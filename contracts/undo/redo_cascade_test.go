@@ -12,9 +12,22 @@ import (
 )
 
 // The tests in this file pin lacylights-go PR #124 (fixes go#119) at the API
-// boundary: deleting a fixture or a cue list (directly, or as the undo of a
-// create / the redo of a delete) must also delete its child rows, so that a
-// later redo or undo can re-insert them under their original IDs.
+// boundary for two paths: the undo of a fixture create must delete the
+// fixture's instance channels, and the redo of a cue-list delete must delete
+// the list's cues. Either way a later redo or undo can then re-insert the
+// child rows under their original IDs.
+//
+// Each test is one undo/redo scenario. Its subtests are steps of that scenario
+// and run in order on purpose: each step starts from the history position the
+// previous step left, so a failed step stops the steps that depend on it.
+
+// rcDeleteProject deletes a test project with its own timeout, so cleanup
+// still runs when the test's context has already expired.
+func rcDeleteProject(client *graphql.Client, projectID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	deleteTestProject(client, ctx, projectID)
+}
 
 // rcUndo runs undo for the project and returns success and the server message.
 func rcUndo(t *testing.T, client *graphql.Client, ctx context.Context, projectID string) (bool, string) {
@@ -121,10 +134,12 @@ func rcCueListCueIDs(t *testing.T, client *graphql.Client, ctx context.Context, 
 	return ids
 }
 
-// rcCueExists reports whether cue(id) returns a cue. A null result or a
-// GraphQL error both count as "does not exist". cue(id) looks the cue up
-// directly, without its cue list, so it also finds an orphan cue.
-func rcCueExists(client *graphql.Client, ctx context.Context, cueID string) bool {
+// rcCueExists reports whether cue(id) returns a cue. cue(id) returns null for
+// a missing cue, so any request error fails the test instead of counting as
+// "does not exist". cue(id) looks the cue up directly, without its cue list,
+// so it also finds an orphan cue.
+func rcCueExists(t *testing.T, client *graphql.Client, ctx context.Context, cueID string) bool {
+	t.Helper()
 	var resp struct {
 		Cue *struct {
 			ID string `json:"id"`
@@ -137,7 +152,8 @@ func rcCueExists(client *graphql.Client, ctx context.Context, cueID string) bool
 		}
 	`, map[string]interface{}{"id": cueID}, &resp)
 
-	return err == nil && resp.Cue != nil
+	require.NoError(t, err)
+	return resp.Cue != nil
 }
 
 // TestUndoRedo_FixtureCreateRedoRestoresChannels creates a fixture and runs
@@ -151,7 +167,7 @@ func TestUndoRedo_FixtureCreateRedoRestoresChannels(t *testing.T) {
 	client := graphql.NewClient("")
 
 	projectID := createTestProject(t, client, ctx, "Redo Cascade Fixture Test")
-	defer deleteTestProject(client, ctx, projectID)
+	defer rcDeleteProject(client, projectID)
 
 	fixtureID := createTestFixture(t, client, ctx, projectID, "Cascade Fixture", 1)
 
@@ -189,7 +205,7 @@ func TestUndoRedo_CueListDeleteUndoRedoUndo(t *testing.T) {
 	client := graphql.NewClient("")
 
 	projectID := createTestProject(t, client, ctx, "Redo Cascade CueList Test")
-	defer deleteTestProject(client, ctx, projectID)
+	defer rcDeleteProject(client, projectID)
 
 	// Create a look for the cues
 	var lookResp struct {
@@ -292,10 +308,9 @@ func TestUndoRedo_CueListDeleteUndoRedoUndo(t *testing.T) {
 			}
 		`, map[string]interface{}{"id": cueListID}, &resp)
 
-		// The cue list should not be found (expect error or nil response)
-		if err == nil {
-			assert.Nil(t, resp.CueList, "cue list should be nil after redo")
-		}
+		// cueList(id) returns null for a missing cue list, not an error.
+		require.NoError(t, err)
+		assert.Nil(t, resp.CueList, "cue list should be nil after redo")
 	}) {
 		t.FailNow()
 	}
@@ -303,7 +318,7 @@ func TestUndoRedo_CueListDeleteUndoRedoUndo(t *testing.T) {
 	// Not gated: SecondUndoRestoresCues runs even if this fails.
 	t.Run("RedoDeleteRemovesCues", func(t *testing.T) {
 		for _, id := range cueIDs {
-			assert.False(t, rcCueExists(client, ctx, id), "cue %s should be gone after redo of cue list delete", id)
+			assert.False(t, rcCueExists(t, client, ctx, id), "cue %s should be gone after redo of cue list delete", id)
 		}
 	})
 
