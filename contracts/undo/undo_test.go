@@ -1330,9 +1330,6 @@ func TestUndoRedo_FixtureInstanceCreate(t *testing.T) {
 	})
 
 	// Redo the create operation
-	// Note: This test may fail due to a known backend issue where redo of fixture creation
-	// causes "UNIQUE constraint failed: instance_channels.id" error. This occurs because
-	// the redo operation attempts to recreate channels with the same IDs.
 	t.Run("RedoCreateFixture", func(t *testing.T) {
 		var redoResp struct {
 			Redo struct {
@@ -1355,11 +1352,6 @@ func TestUndoRedo_FixtureInstanceCreate(t *testing.T) {
 		require.NoError(t, err)
 		if !redoResp.Redo.Success && redoResp.Redo.Message != nil {
 			t.Logf("Redo failed with message: %s", *redoResp.Redo.Message)
-			// Known issue: redo of fixture creation may fail with UNIQUE constraint error
-			// Skip assertion until backend fix is applied
-			if contains(*redoResp.Redo.Message, "UNIQUE constraint failed") {
-				t.Skip("Skipping due to known backend issue: UNIQUE constraint on instance_channels.id during redo")
-			}
 		}
 		assert.True(t, redoResp.Redo.Success, "Redo should succeed")
 	})
@@ -1385,10 +1377,6 @@ func TestUndoRedo_FixtureInstanceCreate(t *testing.T) {
 		`, map[string]interface{}{"projectId": projectID}, &fixturesResp)
 
 		require.NoError(t, err)
-		// If redo failed due to known issue, we may have 0 fixtures
-		if len(fixturesResp.FixtureInstances.Fixtures) == 0 {
-			t.Skip("Skipping verification due to redo failure (known backend issue)")
-		}
 		require.Len(t, fixturesResp.FixtureInstances.Fixtures, 1, "Should have one fixture after redo")
 		assert.Equal(t, "Undo Test Fixture", fixturesResp.FixtureInstances.Fixtures[0].Name)
 	})
