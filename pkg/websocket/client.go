@@ -1,9 +1,13 @@
-// Package websocket provides WebSocket client for GraphQL subscription testing.
+// Package websocket provides a WebSocket client for GraphQL subscription
+// testing. The client speaks the graphql-transport-ws protocol. It runs one
+// reader goroutine per connection and is safe for concurrent Subscribe,
+// Unsubscribe and Close callers.
 package websocket
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,26 +19,65 @@ import (
 )
 
 const (
-	// graphql-ws protocol messages
+	// graphql-transport-ws protocol message types
 	ConnectionInit      = "connection_init"
 	ConnectionAck       = "connection_ack"
 	Subscribe           = "subscribe"
 	Next                = "next"
 	Error               = "error"
 	Complete            = "complete"
-	ConnectionKeepAlive = "ka"
+	Ping                = "ping"
+	Pong                = "pong"
+	ConnectionKeepAlive = "ka" // legacy graphql-ws keep-alive; ignored
 )
+
+const (
+	// handshakeTimeout bounds the HTTP upgrade, and the wait for
+	// connection_ack when the caller's context has no deadline.
+	handshakeTimeout = 10 * time.Second
+	// writeTimeout bounds each write to the socket.
+	writeTimeout = 10 * time.Second
+)
+
+// ErrClosed is returned when the client has been closed, or its connection
+// has ended.
+var ErrClosed = errors.New("websocket: connection closed")
 
 // Client is a WebSocket client for GraphQL subscriptions.
 type Client struct {
-	endpoint string
-	conn     *websocket.Conn
-	mu       sync.Mutex
-	msgID    int
-	handlers map[string]chan *Message
+	endpoint    string
+	initPayload map[string]interface{}
+
+	// mu guards the connection state and the handler map. It is never held
+	// while writing to the socket or while waiting.
+	mu        sync.Mutex
+	conn      *websocket.Conn
+	connected bool
+	closed    bool          // set by Close, or by the reader when it exits
+	done      chan struct{} // closed when the reader goroutine exits
+	msgID     int
+	handlers  map[string]chan *Message
+
+	// writeMu serializes writes to the socket (gorilla allows one writer).
+	writeMu sync.Mutex
+
+	closeOnce sync.Once
 }
 
-// Message represents a graphql-ws protocol message.
+// ClientOption configures a Client.
+type ClientOption func(*Client)
+
+// WithInitPayload sets the JSON payload sent with connection_init. Servers
+// read connection parameters from it, for example an "Authorization" value.
+// The map is sent unchanged. Without this option (or with a nil map),
+// connection_init has no payload.
+func WithInitPayload(payload map[string]interface{}) ClientOption {
+	return func(c *Client) {
+		c.initPayload = payload
+	}
+}
+
+// Message represents a graphql-transport-ws protocol message.
 type Message struct {
 	ID      string          `json:"id,omitempty"`
 	Type    string          `json:"type"`
@@ -49,7 +92,9 @@ type SubscriptionPayload struct {
 }
 
 // NewClient creates a new WebSocket client for GraphQL subscriptions.
-func NewClient(endpoint string) *Client {
+// An empty endpoint falls back to GRAPHQL_ENDPOINT, then to
+// http://localhost:4001/graphql. http:// and https:// become ws:// and wss://.
+func NewClient(endpoint string, opts ...ClientOption) *Client {
 	if endpoint == "" {
 		endpoint = os.Getenv("GRAPHQL_ENDPOINT")
 	}
@@ -61,24 +106,45 @@ func NewClient(endpoint string) *Client {
 	wsEndpoint := strings.Replace(endpoint, "http://", "ws://", 1)
 	wsEndpoint = strings.Replace(wsEndpoint, "https://", "wss://", 1)
 
-	return &Client{
+	c := &Client{
 		endpoint: wsEndpoint,
 		handlers: make(map[string]chan *Message),
 	}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
-// Connect establishes a WebSocket connection and performs the graphql-ws handshake.
+// Connect opens the WebSocket connection and performs the graphql-transport-ws
+// handshake: it sends connection_init and waits for connection_ack.
+//
+// Connect returns when the ack arrives, when ctx ends (the error wraps
+// ctx.Err()), or when the server closes the connection (the error wraps the
+// *websocket.CloseError, so its close code can be inspected). A failed Connect
+// leaves the client unconnected, so Connect may be tried again. Connect on a
+// connected client returns an "already connected" error, and Connect after
+// Close returns ErrClosed.
 func (c *Client) Connect(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.checkCanConnect(); err != nil {
+		return err
+	}
 
 	u, err := url.Parse(c.endpoint)
 	if err != nil {
 		return fmt.Errorf("invalid endpoint URL: %w", err)
 	}
 
+	var initPayload json.RawMessage
+	if c.initPayload != nil {
+		initPayload, err = json.Marshal(c.initPayload)
+		if err != nil {
+			return fmt.Errorf("failed to marshal connection_init payload: %w", err)
+		}
+	}
+
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+		HandshakeTimeout: handshakeTimeout,
 		Subprotocols:     []string{"graphql-transport-ws"},
 	}
 
@@ -87,42 +153,145 @@ func (c *Client) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 
+	// The state may have changed while dialing (Close, or another Connect).
+	c.mu.Lock()
+	if err := c.checkCanConnectLocked(); err != nil {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return err
+	}
 	c.conn = conn
+	c.mu.Unlock()
 
-	// Send connection_init
-	initMsg := Message{Type: ConnectionInit}
-	if err := c.sendMessage(&initMsg); err != nil {
+	// fail undoes the connection, so a later Connect can try again.
+	fail := func(err error) error {
 		_ = conn.Close()
-		return fmt.Errorf("failed to send connection_init: %w", err)
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+		}
+		c.mu.Unlock()
+		return err
 	}
 
-	// Wait for connection_ack
-	ackMsg, err := c.readMessage()
-	if err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("failed to read connection_ack: %w", err)
+	// When ctx ends, close the socket so a blocked read or write returns.
+	// Close (not SetReadDeadline) is used because gorilla allows Close from
+	// any goroutine, while SetReadDeadline must not run alongside a read.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	ctxErr := func(err error) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("waiting for connection_ack: %w", ctx.Err())
+		}
+		return err
 	}
 
-	if ackMsg.Type != ConnectionAck {
-		_ = conn.Close()
-		return fmt.Errorf("expected connection_ack, got %s", ackMsg.Type)
+	if err := c.sendMessage(&Message{Type: ConnectionInit, Payload: initPayload}); err != nil {
+		return fail(ctxErr(fmt.Errorf("failed to send connection_init: %w", err)))
 	}
 
-	// Start message handler
-	go c.handleMessages()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		// Same goroutine as the read below, so this is allowed.
+		if err := conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+			return fail(fmt.Errorf("failed to set read deadline: %w", err))
+		}
+	}
+
+	if err := c.waitForAck(conn); err != nil {
+		return fail(ctxErr(err))
+	}
+
+	// If the AfterFunc already started, the socket is (or soon will be)
+	// closed, so the connection is unusable even though the ack arrived.
+	if !stop() {
+		return fail(fmt.Errorf("waiting for connection_ack: %w", ctx.Err()))
+	}
+
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		return fail(fmt.Errorf("failed to clear read deadline: %w", err))
+	}
+
+	// One critical section, so Close never sees connected with a nil done.
+	c.mu.Lock()
+	if c.closed {
+		// Close ran during the handshake.
+		c.mu.Unlock()
+		return fail(ErrClosed)
+	}
+	done := make(chan struct{})
+	c.done = done
+	c.connected = true
+	c.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		c.handleMessages(conn)
+	}()
 
 	return nil
 }
 
-// Close closes the WebSocket connection.
-func (c *Client) Close() error {
+// checkCanConnect reports whether Connect may start.
+func (c *Client) checkCanConnect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.checkCanConnectLocked()
+}
 
+// checkCanConnectLocked is checkCanConnect for callers that hold c.mu.
+func (c *Client) checkCanConnectLocked() error {
+	if c.closed {
+		return ErrClosed
+	}
 	if c.conn != nil {
-		return c.conn.Close()
+		return errors.New("websocket: already connected")
 	}
 	return nil
+}
+
+// waitForAck reads messages until connection_ack arrives. It answers ping
+// with pong and skips ka and pong. Any other message type is an error.
+func (c *Client) waitForAck(conn *websocket.Conn) error {
+	for {
+		msg, err := readMessage(conn)
+		if err != nil {
+			return fmt.Errorf("waiting for connection_ack: %w", err)
+		}
+		switch msg.Type {
+		case ConnectionAck:
+			return nil
+		case Ping:
+			if err := c.sendMessage(&Message{Type: Pong, Payload: msg.Payload}); err != nil {
+				return fmt.Errorf("failed to send pong: %w", err)
+			}
+		case Pong, ConnectionKeepAlive:
+			// ignore
+		default:
+			return fmt.Errorf("expected connection_ack, got %s", msg.Type)
+		}
+	}
+}
+
+// Close closes the WebSocket connection and waits for the reader goroutine
+// to exit. After Close, Connect returns ErrClosed. Close on a client that
+// never connected returns nil.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	conn, done := c.conn, c.done
+	c.mu.Unlock()
+
+	if conn == nil {
+		return nil
+	}
+	var err error
+	c.closeOnce.Do(func() { err = conn.Close() })
+	// No lock is held while waiting.
+	if done != nil {
+		<-done
+	}
+	return err
 }
 
 // Subscribe starts a subscription and returns a channel for receiving messages.
@@ -216,6 +385,8 @@ func (c *Client) CollectMessages(ctx context.Context, query string, variables ma
 	}
 }
 
+// sendMessage writes one message. It checks the state under mu, releases
+// mu, and holds only writeMu for the write itself.
 func (c *Client) sendMessage(msg *Message) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -223,21 +394,26 @@ func (c *Client) sendMessage(msg *Message) error {
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	conn, closed := c.conn, c.closed
+	c.mu.Unlock()
 
-	if c.conn == nil {
+	if closed {
+		return ErrClosed
+	}
+	if conn == nil {
 		return fmt.Errorf("not connected")
 	}
 
-	return c.conn.WriteMessage(websocket.TextMessage, data)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return err
+	}
+	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func (c *Client) readMessage() (*Message, error) {
-	if c.conn == nil {
-		return nil, fmt.Errorf("not connected")
-	}
-
-	_, data, err := c.conn.ReadMessage()
+func readMessage(conn *websocket.Conn) (*Message, error) {
+	_, data, err := conn.ReadMessage()
 	if err != nil {
 		return nil, err
 	}
@@ -250,12 +426,15 @@ func (c *Client) readMessage() (*Message, error) {
 	return &msg, nil
 }
 
-func (c *Client) handleMessages() {
+func (c *Client) handleMessages(conn *websocket.Conn) {
 	for {
-		msg, err := c.readMessage()
+		msg, err := readMessage(conn)
 		if err != nil {
-			// Connection closed
+			// Connection ended: close the socket, mark the client closed,
+			// and close every subscription channel.
+			c.closeOnce.Do(func() { _ = conn.Close() })
 			c.mu.Lock()
+			c.closed = true
 			for _, ch := range c.handlers {
 				close(ch)
 			}
