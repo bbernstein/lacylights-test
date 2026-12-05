@@ -46,6 +46,7 @@ The foundation of our testing is contract validation for the lacylights-go Graph
 - **Distribution** (`integration/distribution/`) - S3 binary downloads, checksums, version consistency
 - **Fade Rate Integration** - Cross-system fade timing validation
 - **Shared workflows** (`integration/workflows/inlinereview/`) - runs the inline shell of `.github/workflows/claude-inline-review.yml`, which is identical in every LacyLights repo, against a fake `gh`. It also pins the reviewer's sandbox and checks that the workflow's skip conditions stay in sync (`make test-workflows`, part of `make test-ci`). A separate, local, opt-in `make check-workflow-drift` compares origin/main copies: each known repo checked out next to this one must have an identical copy, other lacylights checkouts are compared if they have one, and repos that aren't checked out are listed as not checked.
+- **Art-Net CI job** (`integration/workflows/artnetjob/`) - unit-style tests for this repo's own `artnet-contracts` job (no server): the `test-ci` / `ARTNET_CONTRACT_PKGS` package split, `scripts/run-artnet-contracts.sh` (preflight, fail on skip, fail when no test passed) run with a fake `go` and a fake GraphQL server, and the job's loopback guard check run with fake `iptables`. Part of `make test-workflows`.
 
 ### CI/CD Infrastructure
 
@@ -55,6 +56,7 @@ The foundation of our testing is contract validation for the lacylights-go Graph
 - **Manual workflow dispatch** with branch selection for pre-merge integration testing
 - Lint and test jobs in GitHub Actions
 - Branch selection for: lacylights-test, lacylights-go, lacylights-fe, lacylights-mcp
+- **Art-Net contracts job** (`artnet-contracts`, not required yet) - runs `contracts/dmx`, `contracts/fade` and `contracts/effects` against a server whose Art-Net output can only reach loopback (firewall guard with a drop counter, `ARTNET_BROADCAST=127.0.0.1` with a fresh database, `systemInfo` preflight). Any skipped test fails the job.
 
 ---
 

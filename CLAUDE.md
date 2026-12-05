@@ -22,11 +22,12 @@ make test                # Run all tests
 make test-contracts      # Run API contract tests
 make test-dmx            # Run DMX behavior tests
 make test-fade           # Run fade behavior tests
+make test-artnet         # Run dmx, fade, effects; needs a server sending Art-Net to 127.0.0.1; any skip fails
 make test-preview        # Run preview mode tests
 make test-settings       # Run settings contract tests
 make test-dataexport     # Run CSV/XLSX data export contract tests
 make test-integration    # Run integration tests
-make test-workflows      # Test the shared claude-inline-review workflow (no server)
+make test-workflows      # Test the shared claude-inline-review workflow and the Art-Net job (no server)
 make test-pkg            # Unit tests for the shared pkg/ helpers (no server)
 make check-workflow-drift # Local: known checked-out repos' copies match (fetch first)
 make test-distribution   # Run S3 distribution tests
@@ -68,7 +69,9 @@ lacylights-test/
 │   ├── preview/        # Preview session tests
 │   └── settings/       # System settings tests
 ├── integration/         # Cross-repo integration tests (future)
-│   └── workflows/      # Shared GitHub workflow tests (claude-inline-review setup step)
+│   └── workflows/      # GitHub workflow tests (no server)
+│       ├── inlinereview/ # Shared claude-inline-review setup step
+│       └── artnetjob/    # This repo's artnet-contracts job, its script and the test-ci package split
 ├── e2e/                # End-to-end tests (future)
 ├── stress/             # Performance tests (future)
 ├── pkg/                # Shared test utilities
@@ -112,7 +115,9 @@ identical in every LacyLights repo. Its setup-step tests are unit-style, but the
 so it's tested once here. A local, opt-in check (`make check-workflow-drift`; CI can't run it) also compares
 origin/main copies: each known repo that is checked out next to this one must have an identical copy, and
 other lacylights checkouts are compared if they have one. The shell has to stay inline in the workflow: a script file could be changed by a PR and
-would run before the step that holds the Claude token.
+would run before the step that holds the Claude token. `integration/workflows/artnetjob/` also holds unit-style
+tests, for this repo's own Art-Net CI job: the `test-ci` package split, `scripts/run-artnet-contracts.sh`, and
+the `artnet-contracts` job's loopback guard.
 
 ### GraphQL Client Usage
 ```go
@@ -165,6 +170,7 @@ frames := receiver.CaptureFrames(ctx, 5*time.Second)
 | Workflow | File | Purpose |
 |----------|------|---------|
 | Test | `test.yml` | Run all tests on PRs and main |
+| Art-Net contracts | `test.yml` (job `artnet-contracts`) | Run dmx, fade, effects with Art-Net sent only to loopback (not required yet) |
 | Manual | `test.yml` (workflow_dispatch) | Run with specific repo branches |
 
 ### Manual Workflow Triggering
@@ -174,6 +180,31 @@ Tests can be run against specific branches from multiple repos:
 2. Click "Run workflow"
 3. Select branches for each repo
 4. Tests validate the branch combination works together
+
+### Art-Net contracts in CI
+
+The `artnet-contracts` job in `test.yml` runs the three packages that read real Art-Net output from the
+server: `contracts/dmx`, `contracts/fade` and `contracts/effects`. It is **not a required check yet**.
+
+Three safety layers keep its Art-Net packets on the runner:
+1. **Loopback guard.** Before the server starts, a firewall rule (`iptables` and `ip6tables`, tagged
+   `lacylights-artnet-guard`) drops any Art-Net packet (UDP 6454) that is not headed to loopback. At the end,
+   the job reads the rule's drop counter and fails if the rule is missing or dropped any packet.
+2. **Server settings.** The server runs with `ARTNET_BROADCAST=127.0.0.1` and a fresh database, so no saved
+   setting can point it somewhere else.
+3. **Preflight.** Before any test runs, `scripts/run-artnet-contracts.sh` asks the server's `systemInfo` and
+   stops unless it reports `artnetEnabled=true` and `artnetBroadcastAddress=127.0.0.1`.
+
+Any skipped test fails the job, and so does a run where no test passed. A skip there means the tests did
+not really check anything.
+
+The Art-Net package list is defined once in the Makefile as `ARTNET_CONTRACT_PKGS`. `make test-ci` runs
+every other contract package, found with `go list`, so a new contract package runs there automatically.
+If a new package needs Art-Net output, add it to `ARTNET_CONTRACT_PKGS`.
+
+To run it locally, start a server with `ARTNET_ENABLED=true ARTNET_BROADCAST=127.0.0.1` and a fresh
+database, then run `make test-artnet GO_SERVER_URL=http://localhost:<port>/graphql`. Never point a test
+server at a real lighting network.
 
 ## Configuration
 

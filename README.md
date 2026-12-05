@@ -135,6 +135,7 @@ make test
 make test-contracts   # API contract tests
 make test-dmx         # DMX behavior tests (requires Art-Net)
 make test-fade        # Fade behavior tests (includes Art-Net capture)
+make test-artnet      # dmx, fade, effects; needs a server sending Art-Net to 127.0.0.1; any skip fails
 make test-preview     # Preview mode tests
 make test-settings    # Settings contract tests
 make test-integration # Integration tests (includes fade rate tests)
@@ -154,10 +155,19 @@ make stop-go-server   # Stop the server
 |----------|---------|-------------|
 | `GRAPHQL_ENDPOINT` | `http://localhost:4001/graphql` | Server GraphQL endpoint |
 | `GO_SERVER_URL` | `http://localhost:4001/graphql` | Alias for GRAPHQL_ENDPOINT |
-| `ARTNET_LISTEN_PORT` | `6455` | Port to listen for Art-Net packets |
-| `ARTNET_BROADCAST` | `127.0.0.1` | Broadcast address for Art-Net |
+| `ARTNET_LISTEN_PORT` | `6454` | Port to listen for Art-Net packets |
+| `ARTNET_BROADCAST` | `127.0.0.1` (set by `make start-go-server`, `test-fade`, `test-effects`, `test-artnet`) | Server: where it sends Art-Net. Tests: `127.0.0.1` makes the receiver bind to loopback |
 
-> **Note:** Tests use Art-Net port **6455** and localhost broadcast (`127.0.0.1`) by default to avoid conflicts with other Art-Net software running on the standard port 6454.
+> **Note:** Tests listen on the standard Art-Net port **6454** by default. Set `ARTNET_BROADCAST=127.0.0.1` for both the server and the tests: the server then sends only to loopback, and the test receiver binds to `127.0.0.1` instead of every network interface. If other Art-Net software on your machine already uses port 6454, pick another port for both the server (`ARTNET_PORT`) and the tests (`ARTNET_LISTEN_PORT`).
+
+## Art-Net contracts in CI
+
+The `artnet-contracts` job in `.github/workflows/test.yml` runs the DMX, fade and effects tests (`contracts/dmx`, `contracts/fade`, `contracts/effects`) against a server whose Art-Net output can only reach loopback. It is not a required check yet.
+
+- **Safety:** a firewall rule drops any Art-Net packet not headed to loopback, and the job fails if that rule dropped anything. The server runs with `ARTNET_BROADCAST=127.0.0.1` and a fresh database. Before any test runs, a preflight asks the server's `systemInfo` and stops unless it reports Art-Net on and `127.0.0.1`.
+- **Skips fail:** any skipped test fails the job, and so does a run where no test passed.
+- **New packages:** `make test-ci` runs every other contract package automatically. If a new package needs Art-Net output, add it to `ARTNET_CONTRACT_PKGS` in the Makefile.
+- **Run it locally:** start a server with `ARTNET_ENABLED=true ARTNET_BROADCAST=127.0.0.1` and a fresh database, then run `make test-artnet GO_SERVER_URL=http://localhost:<port>/graphql`. Never point a test server at a real lighting network.
 
 ## Test Categories
 
