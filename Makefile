@@ -154,6 +154,7 @@ test-ci:
 	@# All suites always run, and the target fails if any does, so none can hide another.
 	@# The workflow tests and the pkg/ unit tests need no server.
 	@# GRAPHQL_ENDPOINT is cleared for the pkg/ tests: the pkg/graphql tests check the default endpoint.
+	@# The pkg/ tests use -race, which needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
 	status=0; \
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/... || status=1; \
 	GRAPHQL_ENDPOINT= $(GO) test $(GOFLAGS) -race -count=1 ./pkg/... || status=1; \
