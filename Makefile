@@ -9,7 +9,7 @@ GO_SERVER_URL ?= http://localhost:4001/graphql
 # Art-Net settings (standard port 6454, localhost for testing)
 ARTNET_LISTEN_PORT ?= 6454
 
-.PHONY: all build clean test test-ci test-all test-workflows check-workflow-drift test-contracts test-contracts-go \
+.PHONY: all build clean test test-ci test-all test-workflows test-pkg check-workflow-drift test-contracts test-contracts-go \
         test-dmx test-fade test-effects test-preview test-settings test-undo test-dataexport lint help deps \
         start-go-server stop-go-server wait-for-server test-load run-load-tests \
         e2e e2e-ui e2e-setup e2e-headed
@@ -151,10 +151,13 @@ test:
 ## This skips fade/DMX tests that require Art-Net packet capture
 test-ci:
 	@echo "Running CI-safe tests (no Art-Net required)..."
-	@# Both suites always run, and the target fails if either does, so neither can hide the other.
-	@# The workflow tests need no server.
+	@# All suites always run, and the target fails if any does, so none can hide another.
+	@# The workflow tests and the pkg/ unit tests need no server.
+	@# GRAPHQL_ENDPOINT is cleared for the pkg/ tests: the pkg/graphql tests check the default endpoint.
+	@# The pkg/ tests use -race, which needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
 	status=0; \
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/... || status=1; \
+	GRAPHQL_ENDPOINT= $(GO) test $(GOFLAGS) -race -count=1 ./pkg/... || status=1; \
 	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) SKIP_FADE_TESTS=1 \
 		$(GO) test $(GOFLAGS) -p 1 ./contracts/api/... ./contracts/crud/... ./contracts/dataexport/... ./contracts/importexport/... ./contracts/ofl/... ./contracts/playback/... ./contracts/preview/... ./contracts/settings/... ./contracts/undo/... || status=1; \
 	exit $$status
@@ -162,6 +165,12 @@ test-ci:
 ## test-workflows: Test the shared claude-inline-review workflow's setup step and sandbox (no server)
 test-workflows:
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/...
+
+## test-pkg: Unit tests for the shared pkg/ helpers (no server; -race, so it needs cgo and a C compiler)
+test-pkg:
+	@# GRAPHQL_ENDPOINT is cleared: the pkg/graphql tests check the default endpoint.
+	@# -race needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
+	GRAPHQL_ENDPOINT= $(GO) test $(GOFLAGS) -race -count=1 ./pkg/...
 
 ## check-workflow-drift: Local, strict check that sibling repos have an identical claude-inline-review.yml
 # Compares origin/main copies with this repo's (fetch all repos first). The known repos (go, fe, mcp, rpi,
@@ -174,8 +183,15 @@ check-workflow-drift:
 ## test-all: Run all tests including integration tests
 test-all:
 	@echo "Running all tests including integration..."
+	@# The pkg/ unit tests run through test-pkg, which clears GRAPHQL_ENDPOINT (the pkg/graphql
+	@# tests check the default endpoint). Only the module's top-level pkg/ tree is left out of the
+	@# first part, because that is exactly what test-pkg runs. Both parts always run; the target
+	@# fails if either does.
+	status=0; \
 	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) \
-		$(GO) test $(GOFLAGS) -p 1 ./...
+		$(GO) test $(GOFLAGS) -p 1 $$($(GO) list ./... | grep -v '^github.com/bbernstein/lacylights-test/pkg/') || status=1; \
+	$(MAKE) test-pkg || status=1; \
+	exit $$status
 
 # =============================================================================
 # LINT

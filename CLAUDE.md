@@ -12,7 +12,7 @@ LacyLights Test is the **central integration testing hub** for the entire LacyLi
 - Ensures DMX output correctness
 - Tests performance under load
 
-**This is NOT a unit test repository.** Unit tests live in each component's own repo. (One exception, for the workflow shared by every repo: see "Exception: shared workflows" below.)
+**This is NOT a unit test repository.** Unit tests live in each component's own repo. Two exceptions: the workflow shared by every repo (see "Exception: shared workflows" below), and this repo's own `pkg/` test helpers, which have unit tests (`make test-pkg`).
 
 ## Development Commands
 
@@ -27,6 +27,7 @@ make test-settings       # Run settings contract tests
 make test-dataexport     # Run CSV/XLSX data export contract tests
 make test-integration    # Run integration tests
 make test-workflows      # Test the shared claude-inline-review workflow (no server)
+make test-pkg            # Unit tests for the shared pkg/ helpers (no server)
 make check-workflow-drift # Local: known checked-out repos' copies match (fetch first)
 make test-distribution   # Run S3 distribution tests
 ```
@@ -206,7 +207,7 @@ Tests can be run against specific branches from multiple repos:
 
 **Avoid:**
 - Writing tests without reading the code being tested
-- Testing implementation details (internal state, private functions), except the shared-workflow tests described under "Exception: shared workflows"
+- Testing implementation details (internal state, private functions), except the shared-workflow tests described under "Exception: shared workflows" and the unit tests of this repo's own `pkg/` helpers (`make test-pkg`)
 - Making tests depend on each other
 - Hardcoded values without explanation
 - Skipping error case testing
@@ -226,7 +227,7 @@ When writing a new test:
 - [ ] Test name clearly describes what's being validated
 - [ ] Includes happy path AND error cases
 - [ ] Creates own data, cleans up after
-- [ ] Validates behavior, not implementation (except the shared-workflow tests; see "Exception: shared workflows")
+- [ ] Validates behavior, not implementation (except the shared-workflow tests, see "Exception: shared workflows", and the `pkg/` helper unit tests)
 - [ ] Clear assertions with helpful error messages
 - [ ] Comments document the contract being validated
 - [ ] Added to appropriate Make target
