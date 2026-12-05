@@ -191,6 +191,7 @@ func TestProjectLookBoards(t *testing.T) {
 	projectA := lbCreateProject(t, ctx, client, fmt.Sprintf("LookBoards Contract A %d", suffix))
 	projectB := lbCreateProject(t, ctx, client, fmt.Sprintf("LookBoards Contract B %d", suffix))
 	lookID := createTestLook(t, client, ctx, projectA, fmt.Sprintf("LookBoards Contract Look %d", suffix))
+	require.NotEmpty(t, lookID)
 
 	nameWithButton := fmt.Sprintf("LookBoards Contract Board 1 %d", suffix)
 	nameEmpty := fmt.Sprintf("LookBoards Contract Board 2 %d", suffix)
@@ -254,8 +255,30 @@ func TestProjectLookBoards(t *testing.T) {
 		require.True(t, foundA, "project A should be in the projects list")
 		require.True(t, foundB, "project B should be in the projects list")
 
+		// Check A against the boards this test created, not only against
+		// Query.lookBoards: both queries read the same repository method,
+		// so a bug there would make them agree on an empty list.
+		assert.ElementsMatch(t, boardsOfA, lbIDs(boardsA), "projects{lookBoards} for A should list both of its look boards")
 		assert.Equal(t, lbIDs(lbTopLevelBoards(t, ctx, client, projectA)), lbIDs(boardsA), "projects{lookBoards} for A must match Query.lookBoards")
 		require.NotNil(t, boardsB, "projects{lookBoards} for B must be [] not null")
 		assert.Empty(t, boardsB)
+	})
+
+	// Error case: an ID that matches no project returns project: null with
+	// no GraphQL error, so lookBoards is never read and nothing leaks.
+	t.Run("UnknownProjectIsNull", func(t *testing.T) {
+		var resp struct {
+			Project *struct {
+				ID         string    `json:"id"`
+				LookBoards []lbBoard `json:"lookBoards"`
+			} `json:"project"`
+		}
+		err := client.Query(ctx, `
+			query ProjectLookBoards($id: ID!) {
+				project(id: $id) { id lookBoards { id } }
+			}
+		`, map[string]interface{}{"id": fmt.Sprintf("lookboards-contract-missing-%d", suffix)}, &resp)
+		require.NoError(t, err)
+		assert.Nil(t, resp.Project, "an unknown project ID should return null")
 	})
 }
