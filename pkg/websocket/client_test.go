@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -950,6 +951,29 @@ func TestHandshakeError_NamesStep(t *testing.T) {
 	})
 }
 
+// passedDeadlineCtx has a deadline in the past but has not ended yet: the
+// moment between a socket timing out at ctx's deadline and ctx's own timer
+// firing.
+type passedDeadlineCtx struct{ context.Context }
+
+func (passedDeadlineCtx) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+func TestHandshakeError_DeadlinePassedBeforeContextEnds(t *testing.T) {
+	c := NewClient("http://h/graphql")
+	ctx := passedDeadlineCtx{context.Background()}
+	require.NoError(t, ctx.Err(), "the test context must not have ended yet")
+
+	err := c.handshakeError(ctx, "dialing", errors.New("read tcp: i/o timeout"))
+	assert.True(t, errors.Is(err, context.DeadlineExceeded), "want DeadlineExceeded, got %v", err)
+	assert.Equal(t, "dialing: context deadline exceeded", err.Error())
+
+	// A deadline still in the future keeps the step's own error.
+	future, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	stepErr := errors.New("read tcp: i/o timeout")
+	assert.Equal(t, stepErr, c.handshakeError(future, "dialing", stepErr))
+}
+
 // TestConnect_RetryAfterFailure checks the documented rule that a failed
 // Connect leaves the client unconnected, so Connect can be tried again.
 func TestConnect_RetryAfterFailure(t *testing.T) {
@@ -1167,4 +1191,96 @@ func TestConnect_DeadlineStepsReportCause(t *testing.T) {
 			waitServe(t, result)
 		})
 	}
+}
+
+// silentListener accepts TCP connections but never answers the HTTP
+// upgrade, so the client's dial hangs until something ends it. Each
+// accepted connection is pushed onto the returned channel.
+func silentListener(t *testing.T) (string, <-chan net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan net.Conn, 4)
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			accepted <- conn
+		}
+	}()
+	return "ws://" + ln.Addr().String() + "/graphql", accepted
+}
+
+// TestConnect_DialFailureReportsCause checks that a dial that fails because
+// ctx ended or Close ran reports that cause, and that any other dial failure
+// keeps its own error.
+func TestConnect_DialFailureReportsCause(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		endpoint, _ := silentListener(t)
+		c := NewClient(endpoint)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		err := connectWithin(t, c, ctx, waitLimit)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, context.DeadlineExceeded), "want DeadlineExceeded in the chain, got %v", err)
+		assert.True(t, strings.HasPrefix(err.Error(), "dialing: "), "error should name the step, got %v", err)
+	})
+
+	t.Run("close", func(t *testing.T) {
+		endpoint, accepted := silentListener(t)
+		c := NewClient(endpoint)
+		ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+		defer cancel()
+
+		result := startConnect(c, ctx)
+		var serverConn net.Conn
+		select {
+		case serverConn = <-accepted:
+		case <-time.After(waitLimit):
+			t.Fatal("client did not dial within 5s")
+		}
+		require.NoError(t, c.Close())
+		// Now make the dial fail on its own (not through ctx).
+		_ = serverConn.Close()
+
+		err := waitConnect(t, c, result, waitLimit)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed in the chain, got %v", err)
+	})
+
+	t.Run("other_failure", func(t *testing.T) {
+		endpoint, accepted := silentListener(t)
+		c := NewClient(endpoint)
+		ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+		defer cancel()
+
+		result := startConnect(c, ctx)
+		select {
+		case serverConn := <-accepted:
+			_ = serverConn.Close()
+		case <-time.After(waitLimit):
+			t.Fatal("client did not dial within 5s")
+		}
+
+		err := waitConnect(t, c, result, waitLimit)
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrClosed), "got ErrClosed for a plain dial failure: %v", err)
+		assert.True(t, strings.HasPrefix(err.Error(), "failed to connect: "), "want the dial's own error, got %v", err)
+	})
 }

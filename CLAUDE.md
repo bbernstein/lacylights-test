@@ -12,7 +12,7 @@ LacyLights Test is the **central integration testing hub** for the entire LacyLi
 - Ensures DMX output correctness
 - Tests performance under load
 
-**This is NOT a unit test repository.** Unit tests live in each component's own repo. (One exception, for the workflow shared by every repo: see "Exception: shared workflows" below. This repo's own `pkg/` test helpers also have unit tests: `make test-pkg`.)
+**This is NOT a unit test repository.** Unit tests live in each component's own repo. Two exceptions: the workflow shared by every repo (see "Exception: shared workflows" below), and this repo's own `pkg/` test helpers, which have unit tests (`make test-pkg`).
 
 ## Development Commands
 

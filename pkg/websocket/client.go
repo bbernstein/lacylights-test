@@ -138,7 +138,10 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 //
 // Connect returns when the ack arrives, when ctx ends (the error wraps
 // ctx.Err()), or when the server closes the connection (the error wraps the
-// *websocket.CloseError, so its close code can be inspected). A failed Connect
+// *websocket.CloseError, so its close code can be inspected). While the
+// HTTP upgrade is in progress, gorilla stops only at ctx's deadline or the
+// 10s handshake timeout, not when ctx is cancelled; the error still wraps
+// ctx.Err() once the dial ends. A failed Connect
 // leaves the client unconnected, so Connect may be tried again. Connect on a
 // connected client returns an "already connected" error, and Connect while
 // another Connect is still running returns a "connect already in progress"
@@ -173,7 +176,8 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("failed to connect: %w", err)
+		// If ctx ended or Close ran while dialing, that is the real cause.
+		return c.handshakeError(ctx, "dialing", fmt.Errorf("failed to connect: %w", err))
 	}
 
 	// Close may have run while dialing. (No other Connect can be running:
@@ -257,8 +261,16 @@ func (c *Client) Connect(ctx context.Context) error {
 // names the step and wraps ctx.Err() or ErrClosed. Otherwise it returns the
 // step's own error unchanged.
 func (c *Client) handshakeError(ctx context.Context, step string, err error) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("%s: %w", step, ctx.Err())
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		// The dial sets the socket deadline to ctx's deadline, so the socket
+		// can time out just before ctx's own timer marks ctx as ended.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			ctxErr = context.DeadlineExceeded
+		}
+	}
+	if ctxErr != nil {
+		return fmt.Errorf("%s: %w", step, ctxErr)
 	}
 	c.mu.Lock()
 	closed := c.closed
@@ -464,7 +476,9 @@ func (c *Client) Unsubscribe(id string) error {
 // after duration or a complete message, an error for an error message,
 // ctx.Err() when ctx ends, and ErrClosed when the connection ends first
 // (the messages collected so far are returned too). If another goroutine
-// calls Unsubscribe on this subscription, it returns nil.
+// calls Unsubscribe on this subscription, it returns nil, unless Close also
+// runs before CollectMessages sees the closed channel: then it cannot tell
+// the two apart and returns ErrClosed.
 func (c *Client) CollectMessages(ctx context.Context, query string, variables map[string]interface{}, duration time.Duration) ([]json.RawMessage, error) {
 	ch, id, err := c.Subscribe(ctx, query, variables)
 	if err != nil {
