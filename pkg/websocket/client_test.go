@@ -971,3 +971,86 @@ func TestSubscribe_NotConnected(t *testing.T) {
 		assertReaderAlive(t, conn)
 	})
 }
+
+// TestConnect_SecondConnectWhileRunning checks that a Connect started while
+// another is still in its handshake fails at once with "in progress", and
+// does not open a second socket.
+func TestConnect_SecondConnectWhileRunning(t *testing.T) {
+	srv := newFakeServer(t)
+	c := NewClient(srv.URL())
+	result := startConnect(c, context.Background())
+	conn := srv.accept(t)
+	require.Equal(t, ConnectionInit, readMsg(t, conn).Type)
+
+	// The first Connect is waiting for the ack.
+	err := connectWithin(t, c, context.Background(), waitLimit)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "connect already in progress")
+	assert.False(t, errors.Is(err, ErrClosed), "the client is not closed")
+	select {
+	case <-srv.conns:
+		t.Fatal("the second Connect opened a socket")
+	default:
+	}
+
+	writeMsg(t, conn, Message{Type: ConnectionAck})
+	require.NoError(t, waitConnect(t, c, result, waitLimit), "the first Connect still succeeds")
+}
+
+// TestUnsubscribe_DuringHandshake checks that Unsubscribe before the ack
+// refuses and writes nothing to the handshake's socket.
+func TestUnsubscribe_DuringHandshake(t *testing.T) {
+	srv := newFakeServer(t)
+	c := NewClient(srv.URL())
+	result := startConnect(c, context.Background())
+	conn := srv.accept(t)
+	require.Equal(t, ConnectionInit, readMsg(t, conn).Type)
+
+	err := c.Unsubscribe("sub_1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not connected")
+	assert.False(t, errors.Is(err, ErrClosed), "the client is not closed")
+
+	writeMsg(t, conn, Message{Type: ConnectionAck})
+	require.NoError(t, waitConnect(t, c, result, waitLimit))
+	// The next message the server reads is the pong, not a complete.
+	assertReaderAlive(t, conn)
+}
+
+// TestCollectMessages_UnsubscribeReturnsNil checks that when another
+// goroutine calls Unsubscribe, CollectMessages returns nil (not ErrClosed),
+// because the connection is still up.
+func TestCollectMessages_UnsubscribeReturnsNil(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+
+	type collected struct {
+		msgs []json.RawMessage
+		err  error
+	}
+	out := make(chan collected, 1)
+	go func() {
+		// Far longer than waitLimit, so only the Unsubscribe can end it in time.
+		msgs, err := c.CollectMessages(context.Background(), "subscription { s }", nil, time.Minute)
+		out <- collected{msgs, err}
+	}()
+
+	sub := readMsg(t, conn)
+	require.Equal(t, Subscribe, sub.Type)
+	writeMsg(t, conn, Message{ID: sub.ID, Type: Next, Payload: json.RawMessage(`{"data":{"n":1}}`)})
+	// Wait until the next has been routed, so it is queued before Unsubscribe.
+	assertReaderAlive(t, conn)
+	require.NoError(t, c.Unsubscribe(sub.ID))
+	msg := readMsg(t, conn)
+	assert.Equal(t, Complete, msg.Type)
+	assert.Equal(t, sub.ID, msg.ID)
+
+	select {
+	case r := <-out:
+		assert.NoError(t, r.err, "Unsubscribe is not a dropped connection")
+		require.Len(t, r.msgs, 1)
+		assert.JSONEq(t, `{"data":{"n":1}}`, string(r.msgs[0]))
+	case <-time.After(waitLimit):
+		t.Fatalf("CollectMessages did not return within %s", waitLimit)
+	}
+}

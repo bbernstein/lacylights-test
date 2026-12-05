@@ -52,13 +52,14 @@ type Client struct {
 
 	// mu guards the connection state and the handler map. It is never held
 	// while writing to the socket or while waiting.
-	mu        sync.Mutex
-	conn      *websocket.Conn
-	connected bool
-	closed    bool          // set by Close, or by the reader when it exits
-	done      chan struct{} // closed when the reader goroutine exits
-	msgID     int
-	handlers  map[string]chan *Message
+	mu         sync.Mutex
+	conn       *websocket.Conn
+	connecting bool // a Connect call is running
+	connected  bool
+	closed     bool          // set by Close, or by the reader when it exits
+	done       chan struct{} // closed when the reader goroutine exits
+	msgID      int
+	handlers   map[string]chan *Message
 
 	// writeMu serializes writes to the socket (gorilla allows one writer).
 	writeMu sync.Mutex
@@ -129,15 +130,18 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 // ctx.Err()), or when the server closes the connection (the error wraps the
 // *websocket.CloseError, so its close code can be inspected). A failed Connect
 // leaves the client unconnected, so Connect may be tried again. Connect on a
-// connected client returns an "already connected" error. Connect after Close,
-// or during a handshake that Close stopped, returns ErrClosed.
+// connected client returns an "already connected" error, and Connect while
+// another Connect is still running returns a "connect already in progress"
+// error. Connect after Close, or during a handshake that Close stopped,
+// returns ErrClosed.
 //
 // A Client connects once: after its connection ends (Close, or a dropped
 // connection) Connect returns ErrClosed. Use NewClient to connect again.
 func (c *Client) Connect(ctx context.Context) error {
-	if err := c.checkCanConnect(); err != nil {
+	if err := c.beginConnect(); err != nil {
 		return err
 	}
+	defer c.endConnect()
 
 	u, err := url.Parse(c.endpoint)
 	if err != nil {
@@ -162,12 +166,13 @@ func (c *Client) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 
-	// The state may have changed while dialing (Close, or another Connect).
+	// Close may have run while dialing. (No other Connect can be running:
+	// beginConnect refuses a second one.)
 	c.mu.Lock()
-	if err := c.checkCanConnectLocked(); err != nil {
+	if c.closed {
 		c.mu.Unlock()
 		_ = conn.Close()
-		return err
+		return ErrClosed
 	}
 	c.conn = conn
 	c.mu.Unlock()
@@ -224,6 +229,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	done := make(chan struct{})
 	c.done = done
 	c.connected = true
+	c.connecting = false // same critical section, so no caller sees both
 	c.mu.Unlock()
 
 	go func() {
@@ -251,22 +257,30 @@ func (c *Client) handshakeError(ctx context.Context, step string, err error) err
 	return err
 }
 
-// checkCanConnect reports whether Connect may start.
-func (c *Client) checkCanConnect() error {
+// beginConnect reports whether Connect may start and, if so, marks a
+// Connect as running. Only one Connect runs at a time. A Connect that
+// starts must call endConnect when it returns.
+func (c *Client) beginConnect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.checkCanConnectLocked()
-}
-
-// checkCanConnectLocked is checkCanConnect for callers that hold c.mu.
-func (c *Client) checkCanConnectLocked() error {
 	if c.closed {
 		return ErrClosed
+	}
+	if c.connecting {
+		return errors.New("websocket: connect already in progress")
 	}
 	if c.conn != nil {
 		return errors.New("websocket: already connected")
 	}
+	c.connecting = true
 	return nil
+}
+
+// endConnect marks the running Connect as finished.
+func (c *Client) endConnect() {
+	c.mu.Lock()
+	c.connecting = false
+	c.mu.Unlock()
 }
 
 // waitForAck reads messages until connection_ack arrives. It answers ping
@@ -298,7 +312,9 @@ func (c *Client) waitForAck(conn *websocket.Conn) error {
 // than once, and at the same time as a connection drop; it always returns
 // nil. After Close, Connect, Subscribe and Unsubscribe return ErrClosed.
 // Close during a handshake closes the handshake's socket, so that Connect
-// returns ErrClosed right away instead of waiting for its timeout.
+// returns ErrClosed right away instead of waiting for the ack. A dial that is
+// still in progress is not interrupted: Connect returns ErrClosed once the
+// dial finishes (bounded by ctx and the 10s handshake timeout).
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
@@ -388,7 +404,8 @@ func (c *Client) Subscribe(ctx context.Context, query string, variables map[stri
 
 // Unsubscribe stops a subscription: it closes the subscription's channel
 // and sends complete to the server. After Close or a dropped connection it
-// returns ErrClosed.
+// returns ErrClosed. Before Connect has finished it returns a "not
+// connected" error and sends nothing.
 func (c *Client) Unsubscribe(id string) error {
 	msg := Message{
 		ID:   id,
@@ -400,8 +417,16 @@ func (c *Client) Unsubscribe(id string) error {
 		close(ch)
 		delete(c.handlers, id)
 	}
+	closed, connected := c.closed, c.connected
 	c.mu.Unlock()
 
+	if closed {
+		return ErrClosed
+	}
+	if !connected {
+		// During a handshake only the handshake may write to the socket.
+		return errors.New("websocket: not connected")
+	}
 	return c.sendMessage(&msg)
 }
 
@@ -409,7 +434,8 @@ func (c *Client) Unsubscribe(id string) error {
 // until duration passes, ctx ends, or the subscription ends. It returns nil
 // after duration or a complete message, an error for an error message,
 // ctx.Err() when ctx ends, and ErrClosed when the connection ends first
-// (the messages collected so far are returned too).
+// (the messages collected so far are returned too). If another goroutine
+// calls Unsubscribe on this subscription, it returns nil.
 func (c *Client) CollectMessages(ctx context.Context, query string, variables map[string]interface{}, duration time.Duration) ([]json.RawMessage, error) {
 	ch, id, err := c.Subscribe(ctx, query, variables)
 	if err != nil {
@@ -429,8 +455,17 @@ func (c *Client) CollectMessages(ctx context.Context, query string, variables ma
 			return messages, nil
 		case msg, ok := <-ch:
 			if !ok {
-				// Closed without error or complete: the connection ended.
-				return messages, ErrClosed
+				// Closed without error or complete: either the connection
+				// ended or someone called Unsubscribe. The reader and Close
+				// set closed before they close any channel, so closed tells
+				// the two apart.
+				c.mu.Lock()
+				closed := c.closed
+				c.mu.Unlock()
+				if closed {
+					return messages, ErrClosed
+				}
+				return messages, nil
 			}
 			switch msg.Type {
 			case Next:
