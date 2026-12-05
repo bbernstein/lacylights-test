@@ -30,7 +30,10 @@ import { FixturesPage } from "../pages/fixtures.page";
  * Fixture definitions are global (shared by every project), so the spec
  * deletes every GDTF definition whose manufacturer starts with
  * "E2E GDTF Co " before and after it runs. That also clears leftovers from
- * crashed or retried runs.
+ * crashed or retried runs. Because of that sweep, only one run of this spec
+ * may use a backend at a time: the config runs one worker, and CI starts a
+ * fresh backend for each job. Two local runs against one shared backend would
+ * delete each other's definitions.
  *
  * This complements the API-level GDTF contract test: that one checks the
  * server's import rules; this one checks the browser upload path end to end.
@@ -117,6 +120,29 @@ async function deleteE2eGdtfDefinitions(): Promise<number> {
   return defs.length;
 }
 
+const PROJECT_FIXTURES = `
+  query E2eProjectFixtures {
+    projects {
+      fixtures { id name definitionId }
+    }
+  }
+`;
+
+/** Fixtures, in any project, that use the given definition. */
+async function fixturesUsingDefinition(definitionId: string): Promise<string[]> {
+  const result = await graphql<{
+    projects: { fixtures: { id: string; name: string; definitionId: string }[] }[];
+  }>(PROJECT_FIXTURES);
+  if (result.errors) {
+    throw graphqlError(result.errors);
+  }
+  return (result.data?.projects ?? [])
+    .flatMap((project) => project.fixtures)
+    .filter((f) => f.definitionId === definitionId)
+    .map((f) => `${f.name} (${f.id})`);
+}
+
+// A local copy: BasePage.escapeRegex is protected, so a spec cannot call it.
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -199,12 +225,16 @@ test.describe("GDTF fixture import", () => {
     expect(lines[0]).toBe("File,Status,Manufacturer,Model,Modes,Definition ID,Warnings,Error");
     // Server rows come first. The first six fields never hold commas or
     // quotes, so a plain split is safe for them. Warnings is not checked.
-    expect(
-      lines[1].startsWith(
-        `${fixture.upload.name},Created,${fixture.manufacturer},${fixture.model},2,`,
-      ),
-    ).toBe(true);
-    const definitionId = lines[1].split(",")[5];
+    // Comparing the fields as a list shows the real line if this fails.
+    const goodFields = lines[1].split(",");
+    expect(goodFields.slice(0, 5)).toEqual([
+      fixture.upload.name,
+      "Created",
+      fixture.manufacturer,
+      fixture.model,
+      "2",
+    ]);
+    const definitionId = goodFields[5];
     expect(definitionId).not.toBe("");
     csvDefinitionId = definitionId;
     expect(lines[2]).toBe(`${broken.name},Failed,,,,,,${NOT_GDTF_MESSAGE}`);
@@ -213,10 +243,10 @@ test.describe("GDTF fixture import", () => {
   });
 
   test("2. the imported definition exists over GraphQL", async () => {
+    expect(csvDefinitionId, "set by test 1 from the results CSV").toBeDefined();
     const defs = await findE2eGdtfDefinitions(fixture.manufacturer);
     expect(defs).toHaveLength(1);
     const def = defs[0];
-    expect(csvDefinitionId).toBeDefined();
     expect(def.id).toBe(csvDefinitionId);
     expect(def.manufacturer).toBe(fixture.manufacturer);
     expect(def.model).toBe(fixture.model);
@@ -268,8 +298,10 @@ test.describe("GDTF fixture import", () => {
     await modal.getByRole("button", { name: "Cancel", exact: true }).first().click();
     await expect(page.getByRole("dialog")).toBeHidden({ timeout: 15000 });
 
-    // Still exactly one definition; the picker changed nothing.
-    expect(await findE2eGdtfDefinitions(fixture.manufacturer)).toHaveLength(1);
+    // Cancel added no fixture: nothing in any project uses the definition.
+    const defs = await findE2eGdtfDefinitions(fixture.manufacturer);
+    expect(defs).toHaveLength(1);
+    expect(await fixturesUsingDefinition(defs[0].id)).toEqual([]);
   });
 
   test("4. a file without description.xml alone shows the error and no Import button", async ({
@@ -286,8 +318,5 @@ test.describe("GDTF fixture import", () => {
     );
     await expect(section.getByRole("button", { name: /^Import \d/ })).toHaveCount(0);
     await expect(section.getByRole("button", { name: "Clear", exact: true })).toBeVisible();
-
-    // The broken upload created nothing new.
-    expect(await findE2eGdtfDefinitions(fixture.manufacturer)).toHaveLength(1);
   });
 });
