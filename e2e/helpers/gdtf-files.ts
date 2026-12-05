@@ -2,8 +2,10 @@
  * Builds .gdtf files in memory for the GDTF upload e2e test.
  *
  * A .gdtf file is a zip archive with a description.xml inside. The template
- * XML is e2e/fixtures/gdtf/rgbw_par.xml, an exact copy of the synthetic test
- * description in lacylights-go (internal/services/gdtf/testdata). It was
+ * XML is e2e/fixtures/gdtf/rgbw_par.xml. It was copied from the synthetic test
+ * description in lacylights-go (internal/services/gdtf/testdata/rgbw_par.xml,
+ * last changed in go commit 141a02e) and matched it on 2026-12-04. Nothing
+ * keeps the two in sync, so a later go edit will not show up here. It was
  * written for LacyLights tests and is not from GDTF Share.
  *
  * Every run gets new Name, LongName (model), Manufacturer and FixtureTypeID
