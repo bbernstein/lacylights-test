@@ -24,6 +24,10 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  * - Every file this spec uploads is renamed so the project it creates is
  *   named "E2E Test IE ...". afterAll deletes those projects, and global
  *   setup's "E2E Test " cleanup is the backstop.
+ * - Tests run in order (serial mode). Test 3 re-imports the file test 2
+ *   downloaded, and tests 6 and 7 use the project test 4 created. Running
+ *   one of those alone (for example with --grep) stops at its "test N must
+ *   run first" check.
  * - Only the browser download path (a blob link) is covered. The Mac app's
  *   native download bridge is not.
  */
@@ -60,11 +64,10 @@ interface ProjectCounts {
 }
 
 /**
- * Ids of all projects whose name is exactly `name`. Throws on GraphQL errors.
- * It asks only for ids and names, so it stays cheap on a database that holds
- * large shows.
+ * Id and name of every project. Throws on GraphQL errors. It asks only for
+ * ids and names, so it stays cheap on a database that holds large shows.
  */
-async function findProjectIdsByName(name: string): Promise<string[]> {
+async function listProjects(): Promise<Array<{ id: string; name: string }>> {
   const res = await graphql<{ projects: Array<{ id: string; name: string }> }>(`
     query {
       projects {
@@ -76,8 +79,19 @@ async function findProjectIdsByName(name: string): Promise<string[]> {
   if (res.errors?.length || !res.data) {
     throw new Error(`projects query failed: ${JSON.stringify(res.errors)}`);
   }
-  return res.data.projects.filter((p) => p.name === name).map((p) => p.id);
+  return res.data.projects;
 }
+
+/** Ids of all projects whose name is exactly `name`. Throws on GraphQL errors. */
+async function findProjectIdsByName(name: string): Promise<string[]> {
+  return (await listProjects()).filter((p) => p.name === name).map((p) => p.id);
+}
+
+/**
+ * Matches the whole class name "ring-2" only, not "focus:ring-2",
+ * "focus-visible:ring-2" or "ring-20".
+ */
+const RING_2 = /(^|\s)ring-2(\s|$)/;
 
 /**
  * Expect exactly one project with this name and these counts (cues are
@@ -146,14 +160,15 @@ test.describe("Import / Export", () => {
   });
 
   test.afterAll(async () => {
+    let projects: Array<{ id: string; name: string }>;
+    try {
+      projects = await listProjects();
+    } catch (err) {
+      console.warn(`Cleanup: could not list projects: ${err}`);
+      return;
+    }
     for (const name of Object.values(NAMES)) {
-      let ids: string[] = [];
-      try {
-        ids = await findProjectIdsByName(name);
-      } catch (err) {
-        console.warn(`Cleanup: could not list projects named "${name}": ${err}`);
-        continue;
-      }
+      const ids = projects.filter((p) => p.name === name).map((p) => p.id);
       for (const id of ids) {
         try {
           const res = await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id });
@@ -299,10 +314,10 @@ test.describe("Import / Export", () => {
       // fe marks the linked section only with this class (ImportExportPage.tsx:
       // `params.section === section.id ? 'ring-2 ring-blue-500' : ''`); there is
       // no data or aria attribute for it. If fe restyles, update this check.
-      await expect(ie.section("export")).toHaveClass(/ring-2/);
+      await expect(ie.section("export")).toHaveClass(RING_2);
       // Only the linked section is highlighted.
       for (const other of ["import", "fixtures", "data"] as const) {
-        await expect(ie.section(other)).not.toHaveClass(/ring-2/);
+        await expect(ie.section(other)).not.toHaveClass(RING_2);
       }
       await expect(ie.exportProjectSelect()).toHaveValue(id);
     }
@@ -311,6 +326,9 @@ test.describe("Import / Export", () => {
   test("8. a broken JSON file shows the import error and creates no project", async ({ page }) => {
     const ie = new ImportExportPage(page);
     await ie.open();
+    // The backend fails before it reads the name, so a project made by
+    // mistake could have any name. Compare every project id instead.
+    const idsBefore = (await listProjects()).map((p) => p.id).sort();
     // Cut off mid-object, so the backend cannot parse it. The name inside is
     // NAMES.bad, so afterAll would clean up a project if one were created.
     const broken = `{"version":"1.0","project":{"name":${JSON.stringify(NAMES.bad)}},"fixtureInstances":[`;
@@ -323,6 +341,7 @@ test.describe("Import / Export", () => {
     ).rejects.toThrow(/Failed to import project/);
     await expect(ie.section("import").getByRole("alert")).toContainText("Failed to import project");
     await expect(ie.importResult()).toHaveCount(0);
-    expect(await findProjectIdsByName(NAMES.bad), `projects named "${NAMES.bad}"`).toEqual([]);
+    const idsAfter = (await listProjects()).map((p) => p.id).sort();
+    expect(idsAfter, "project ids after the failed import").toEqual(idsBefore);
   });
 });
