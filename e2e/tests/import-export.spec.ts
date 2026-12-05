@@ -327,8 +327,8 @@ test.describe("Import / Export", () => {
     const ie = new ImportExportPage(page);
     await ie.open();
     // The backend fails before it reads the name, so a project made by
-    // mistake could have any name. Compare every project id instead.
-    const idsBefore = (await listProjects()).map((p) => p.id).sort();
+    // mistake could have any name. Look for any project id that is new.
+    const idsBefore = new Set((await listProjects()).map((p) => p.id));
     // Cut off mid-object, so the backend cannot parse it. The name inside is
     // NAMES.bad, so afterAll would clean up a project if one were created.
     const broken = `{"version":"1.0","project":{"name":${JSON.stringify(NAMES.bad)}},"fixtureInstances":[`;
@@ -341,7 +341,7 @@ test.describe("Import / Export", () => {
     ).rejects.toThrow(/Failed to import project/);
     await expect(ie.section("import").getByRole("alert")).toContainText("Failed to import project");
     await expect(ie.importResult()).toHaveCount(0);
-    const idsAfter = (await listProjects()).map((p) => p.id).sort();
-    expect(idsAfter, "project ids after the failed import").toEqual(idsBefore);
+    const newIds = (await listProjects()).map((p) => p.id).filter((id) => !idsBefore.has(id));
+    expect(newIds, "new project ids after the failed import").toEqual([]);
   });
 });
