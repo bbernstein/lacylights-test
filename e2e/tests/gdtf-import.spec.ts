@@ -1,0 +1,242 @@
+import { test, expect, type Locator, type Page } from "@playwright/test";
+import * as fs from "fs";
+import * as path from "path";
+import {
+  GDTF_E2E_MANUFACTURER_PREFIX,
+  buildBrokenGdtf,
+  buildGdtfFixture,
+  makeRunSuffix,
+  type GdtfTestFixture,
+  type GdtfUpload,
+} from "../helpers/gdtf-files";
+import { graphql, GRAPHQL_URL } from "../helpers/graphql";
+import { setupCiProxy } from "../helpers/ci-proxy";
+
+/**
+ * GDTF fixture import E2E tests
+ *
+ * Uploads a generated .gdtf file on the Import / Export screen (real go
+ * backend, real fe static build) and checks:
+ * - the results table (Created row with a GDTF source badge, Failed row for a
+ *   .gdtf archive that has no description.xml),
+ * - the results CSV download,
+ * - the new definition over GraphQL (same ID as in the CSV),
+ * - a broken file on its own (read error listed, no Import button).
+ *
+ * Fixture definitions are global (shared by every project), so the spec
+ * deletes every GDTF definition whose manufacturer starts with
+ * "E2E GDTF Co " before and after it runs. That also clears leftovers from
+ * crashed or retried runs.
+ *
+ * This complements the API-level GDTF contract test: that one checks the
+ * server's import rules; this one checks the browser upload path end to end.
+ *
+ * Test titles are fixed strings: Playwright loads this file more than once,
+ * and each load makes a new suffix.
+ */
+
+interface GdtfDefinition {
+  id: string;
+  manufacturer: string;
+  model: string;
+  source: string;
+  sourceId: string | null;
+  modes: { name: string; channelCount: number }[];
+}
+
+const NOT_GDTF_MESSAGE = "No description.xml found; this is not a GDTF file.";
+
+const template = fs.readFileSync(path.join(__dirname, "../fixtures/gdtf/rgbw_par.xml"), "utf-8");
+const suffix = makeRunSuffix();
+const fixture: GdtfTestFixture = buildGdtfFixture(template, suffix);
+const broken: GdtfUpload = buildBrokenGdtf(suffix);
+
+// Set by test 1 (from the CSV), read by test 2. The describe is serial, and a
+// retry reruns the whole group in a new worker.
+let csvDefinitionId: string | undefined;
+
+const FIND_DEFINITIONS = `
+  query E2eGdtfDefinitions($m: String!) {
+    fixtureDefinitions(filter: { manufacturer: $m, source: GDTF }) {
+      id
+      manufacturer
+      model
+      source
+      sourceId
+      modes { name channelCount }
+    }
+  }
+`;
+
+const DELETE_DEFINITION = `
+  mutation E2eDeleteGdtfDefinition($id: ID!) {
+    deleteFixtureDefinition(id: $id)
+  }
+`;
+
+function graphqlError(errors: unknown): Error {
+  return new Error(`GraphQL error at ${GRAPHQL_URL}: ${JSON.stringify(errors)}`);
+}
+
+/**
+ * GDTF definitions made by this spec. The server matches manufacturer as a
+ * case-insensitive substring, so filter again here by prefix and source.
+ */
+async function findE2eGdtfDefinitions(manufacturer: string): Promise<GdtfDefinition[]> {
+  const result = await graphql<{ fixtureDefinitions: GdtfDefinition[] }>(FIND_DEFINITIONS, {
+    m: manufacturer,
+  });
+  if (result.errors) {
+    throw graphqlError(result.errors);
+  }
+  return (result.data?.fixtureDefinitions ?? []).filter(
+    (def) => def.manufacturer.startsWith(GDTF_E2E_MANUFACTURER_PREFIX) && def.source === "GDTF",
+  );
+}
+
+/** Deletes every GDTF definition this spec could have made. A leak must be loud. */
+async function deleteE2eGdtfDefinitions(): Promise<number> {
+  const defs = await findE2eGdtfDefinitions(GDTF_E2E_MANUFACTURER_PREFIX);
+  for (const def of defs) {
+    const result = await graphql<{ deleteFixtureDefinition: boolean }>(DELETE_DEFINITION, {
+      id: def.id,
+    });
+    if (result.errors) {
+      throw graphqlError(result.errors);
+    }
+    if (result.data?.deleteFixtureDefinition !== true) {
+      throw new Error(
+        `deleteFixtureDefinition(${def.id}) at ${GRAPHQL_URL} returned ${JSON.stringify(result.data)}`,
+      );
+    }
+  }
+  return defs.length;
+}
+
+/** Opens the GDTF section of the Import / Export screen and returns it. */
+async function openGdtfSection(page: Page): Promise<Locator> {
+  await page.goto("/import-export?section=fixtures");
+  await expect(page.getByRole("heading", { name: "Fixture definitions (GDTF)" })).toBeVisible({
+    timeout: 10000,
+  });
+  return page.locator("#import-export-section-fixtures");
+}
+
+function fileInput(section: Locator): Locator {
+  // The input is hidden behind the drop zone, so use a CSS locator.
+  return section.locator('input[type="file"][aria-label="GDTF files"]');
+}
+
+test.describe("GDTF fixture import", () => {
+  test.describe.configure({ mode: "serial" });
+
+  test.beforeAll(async () => {
+    await deleteE2eGdtfDefinitions();
+  });
+
+  test.afterAll(async () => {
+    await deleteE2eGdtfDefinitions();
+  });
+
+  // In CI, set up a fallback proxy in case any code still references port 4000.
+  test.beforeEach(async ({ page }) => {
+    await setupCiProxy(page);
+  });
+
+  test("1. importing a .gdtf with a broken file shows Created and Failed rows and a results CSV", async ({
+    page,
+  }) => {
+    const section = await openGdtfSection(page);
+    await fileInput(section).setInputFiles([fixture.upload, broken]);
+
+    await expect(section.getByTestId("gdtf-found")).toHaveText(
+      "Found 1 fixture type to import. 1 file could not be read.",
+    );
+    await expect(section.getByTestId("gdtf-read-errors")).toContainText(
+      `${broken.name}: ${NOT_GDTF_MESSAGE}`,
+    );
+
+    await section.getByRole("button", { name: "Import 1 fixture type", exact: true }).click();
+
+    const results = section.getByTestId("gdtf-results");
+    const summary = results.getByTestId("gdtf-summary");
+    await expect(summary).toContainText("Created: 1");
+    await expect(summary).toContainText("Failed: 1");
+
+    const goodRow = results.locator("tbody tr").filter({ hasText: fixture.upload.name });
+    await expect(goodRow).toHaveCount(1);
+    await expect(goodRow).toContainText("Created");
+    await expect(goodRow).toContainText(fixture.manufacturer);
+    await expect(goodRow).toContainText(fixture.model);
+    // The file name and manufacturer already contain "GDTF", so check the
+    // badge element itself, not the row text.
+    const badge = goodRow.getByTestId("fixture-source-badge");
+    await expect(badge).toHaveAttribute("data-source", "GDTF");
+    await expect(badge).toHaveText("Source: GDTF");
+    await expect(goodRow.locator("td").nth(3)).toHaveText("2");
+
+    const brokenRow = results.locator("tbody tr").filter({ hasText: broken.name });
+    await expect(brokenRow).toHaveCount(1);
+    await expect(brokenRow).toContainText("Failed");
+    await expect(brokenRow).toContainText(NOT_GDTF_MESSAGE);
+
+    // Start waiting for the download before the click so it is not missed.
+    const downloadPromise = page.waitForEvent("download");
+    await results.getByRole("button", { name: "Download results (CSV)" }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toMatch(/^gdtf-import-results-\d{4}-\d{2}-\d{2}\.csv$/);
+
+    const csvPath = await download.path();
+    const lines = fs.readFileSync(csvPath, "utf-8").split("\r\n");
+    expect(lines[0]).toBe("File,Status,Manufacturer,Model,Modes,Definition ID,Warnings,Error");
+    // Server rows come first. The first six fields never hold commas or
+    // quotes, so a plain split is safe for them. Warnings is not checked.
+    expect(
+      lines[1].startsWith(
+        `${fixture.upload.name},Created,${fixture.manufacturer},${fixture.model},2,`,
+      ),
+    ).toBe(true);
+    const definitionId = lines[1].split(",")[5];
+    expect(definitionId).not.toBe("");
+    csvDefinitionId = definitionId;
+    expect(lines[2]).toBe(`${broken.name},Failed,,,,,,${NOT_GDTF_MESSAGE}`);
+    expect(lines[3]).toBe("");
+    expect(lines).toHaveLength(4);
+  });
+
+  test("2. the imported definition exists over GraphQL", async () => {
+    const defs = await findE2eGdtfDefinitions(fixture.manufacturer);
+    expect(defs).toHaveLength(1);
+    const def = defs[0];
+    expect(csvDefinitionId).toBeDefined();
+    expect(def.id).toBe(csvDefinitionId);
+    expect(def.manufacturer).toBe(fixture.manufacturer);
+    expect(def.model).toBe(fixture.model);
+    expect(def.source).toBe("GDTF");
+    expect(def.sourceId).toBe(fixture.fixtureTypeId);
+    const modes = [...def.modes].sort((a, b) => a.name.localeCompare(b.name));
+    expect(modes).toEqual([
+      { name: "4ch", channelCount: 4 },
+      { name: "6ch", channelCount: 6 },
+    ]);
+  });
+
+  test("3. a file without description.xml alone shows the error and no Import button", async ({
+    page,
+  }) => {
+    const section = await openGdtfSection(page);
+    await fileInput(section).setInputFiles([broken]);
+
+    await expect(section.getByTestId("gdtf-found")).toHaveText(
+      "No GDTF fixture types were found in the selected files. 1 file could not be read.",
+    );
+    await expect(section.getByTestId("gdtf-read-errors")).toContainText(
+      `${broken.name}: ${NOT_GDTF_MESSAGE}`,
+    );
+    await expect(section.getByRole("button", { name: /^Import \d/ })).toHaveCount(0);
+    await expect(section.getByRole("button", { name: "Clear", exact: true })).toBeVisible();
+
+    // The broken upload created nothing new.
+    expect(await findE2eGdtfDefinitions(fixture.manufacturer)).toHaveLength(1);
+  });
+});
