@@ -194,8 +194,15 @@ test.describe("GDTF fixture import", () => {
 
     const results = section.getByTestId("gdtf-results");
     const summary = results.getByTestId("gdtf-summary");
-    await expect(summary).toContainText("Created: 1");
-    await expect(summary).toContainText("Failed: 1");
+    // Check every count exactly, so "Created: 10" or an extra "Updated: 1"
+    // cannot pass.
+    await expect(summary.locator("li")).toHaveText([
+      "Created: 1",
+      "Updated: 0",
+      "Unchanged: 0",
+      "Skipped: 0",
+      "Failed: 1",
+    ]);
 
     const goodRow = results.locator("tbody tr").filter({ hasText: fixture.upload.name });
     await expect(goodRow).toHaveCount(1);
