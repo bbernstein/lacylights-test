@@ -35,8 +35,9 @@ import { FixturesPage } from "../pages/fixtures.page";
  * fresh backend for each job. Two local runs against one shared backend would
  * delete each other's definitions.
  *
- * This complements the API-level GDTF contract test: that one checks the
- * server's import rules; this one checks the browser upload path end to end.
+ * The server's import rules are tested in lacylights-go
+ * (internal/graphql/resolvers/gdtf_resolvers_test.go). This spec checks the
+ * browser upload path end to end.
  *
  * Test titles are fixed strings: Playwright loads this file more than once,
  * and each load makes a new suffix.
@@ -295,6 +296,9 @@ test.describe("GDTF fixture import", () => {
 
     const mode = modal.locator("select#mode");
     await expect(mode).toBeVisible();
+    // This order comes from the server, not the fe: go returns a
+    // definition's modes sorted by name. A failure here after a go change
+    // may mean go changed that order, not that the fe broke.
     await expect(mode.locator("option")).toHaveText([
       "Select mode...",
       "4ch (4 channels)",
