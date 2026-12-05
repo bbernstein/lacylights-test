@@ -274,67 +274,87 @@ func (c *Client) waitForAck(conn *websocket.Conn) error {
 }
 
 // Close closes the WebSocket connection and waits for the reader goroutine
-// to exit. After Close, Connect returns ErrClosed. Close on a client that
-// never connected returns nil.
+// to exit, so every subscription channel is closed when Close returns. It
+// sends a normal close frame first (best effort). Close may be called more
+// than once, and at the same time as a connection drop; it always returns
+// nil. After Close, Connect, Subscribe and Unsubscribe return ErrClosed.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
-	conn, done := c.conn, c.done
+	connected, conn, done := c.connected, c.conn, c.done
 	c.mu.Unlock()
 
-	if conn == nil {
+	if !connected {
+		// Never connected (a handshake in progress sees closed and fails).
 		return nil
 	}
-	var err error
-	c.closeOnce.Do(func() { err = conn.Close() })
-	// No lock is held while waiting.
-	if done != nil {
-		<-done
-	}
-	return err
+
+	c.closeOnce.Do(func() {
+		// WriteControl may run alongside other writes, so writeMu is not
+		// taken: Close must not wait behind a write that is stuck.
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(time.Second))
+		_ = conn.Close()
+	})
+
+	// No lock is held while waiting. A second Close (or one after a drop)
+	// also waits here, so it too returns only after the reader has exited.
+	<-done
+	return nil
 }
 
-// Subscribe starts a subscription and returns a channel for receiving messages.
+// Subscribe starts a subscription and returns a channel for receiving
+// messages, and the subscription id. The channel gets next, error and
+// complete messages for this id, and is closed after error or complete,
+// after Unsubscribe, and when the connection ends. If the consumer falls
+// behind and the channel's buffer (100) is full, new messages are dropped.
+// Subscribe before Connect returns a "not connected" error; after Close or a
+// dropped connection it returns ErrClosed.
 func (c *Client) Subscribe(ctx context.Context, query string, variables map[string]interface{}) (<-chan *Message, string, error) {
-	c.mu.Lock()
-	c.msgID++
-	id := fmt.Sprintf("sub_%d", c.msgID)
-	c.mu.Unlock()
-
-	payload := SubscriptionPayload{
+	payloadBytes, err := json.Marshal(SubscriptionPayload{
 		Query:     query,
 		Variables: variables,
-	}
-
-	payloadBytes, err := json.Marshal(payload)
+	})
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
-	msg := Message{
-		ID:      id,
-		Type:    Subscribe,
-		Payload: payloadBytes,
-	}
-
 	ch := make(chan *Message, 100)
 
+	// Check the state and register the handler in one critical section, so
+	// the reader cannot exit in between and leave this channel open forever.
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, "", ErrClosed
+	}
+	if !c.connected {
+		c.mu.Unlock()
+		return nil, "", errors.New("websocket: not connected")
+	}
+	c.msgID++
+	id := fmt.Sprintf("sub_%d", c.msgID)
 	c.handlers[id] = ch
 	c.mu.Unlock()
 
-	if err := c.sendMessage(&msg); err != nil {
+	if err := c.sendMessage(&Message{ID: id, Type: Subscribe, Payload: payloadBytes}); err != nil {
+		// The reader may already have closed the channel (connection ended).
 		c.mu.Lock()
-		delete(c.handlers, id)
+		if c.handlers[id] == ch {
+			delete(c.handlers, id)
+			close(ch)
+		}
 		c.mu.Unlock()
-		close(ch)
 		return nil, "", fmt.Errorf("failed to send subscribe: %w", err)
 	}
 
 	return ch, id, nil
 }
 
-// Unsubscribe stops a subscription.
+// Unsubscribe stops a subscription: it closes the subscription's channel
+// and sends complete to the server. After Close or a dropped connection it
+// returns ErrClosed.
 func (c *Client) Unsubscribe(id string) error {
 	msg := Message{
 		ID:   id,
@@ -426,25 +446,34 @@ func readMessage(conn *websocket.Conn) (*Message, error) {
 	return &msg, nil
 }
 
+// handleMessages is the reader goroutine. It routes messages to
+// subscription channels by id, answers ping with pong, and ignores pong, ka
+// and unknown ids. It never blocks on a full channel. When the connection
+// ends (a read error, or a frame that is not valid JSON) it marks the client
+// closed, closes every subscription channel, closes the socket and returns.
 func (c *Client) handleMessages(conn *websocket.Conn) {
 	for {
 		msg, err := readMessage(conn)
 		if err != nil {
-			// Connection ended: close the socket, mark the client closed,
-			// and close every subscription channel.
-			c.closeOnce.Do(func() { _ = conn.Close() })
 			c.mu.Lock()
 			c.closed = true
-			for _, ch := range c.handlers {
+			for id, ch := range c.handlers {
 				close(ch)
+				delete(c.handlers, id)
 			}
-			c.handlers = make(map[string]chan *Message)
 			c.mu.Unlock()
+			_ = conn.Close()
 			return
 		}
 
-		// Skip keep-alive messages
-		if msg.Type == ConnectionKeepAlive {
+		switch msg.Type {
+		case Ping:
+			// mu is not held here, so a slow write never blocks Subscribe or
+			// Close. An error means the connection is ending; the next read
+			// fails and cleans up.
+			_ = c.sendMessage(&Message{Type: Pong, Payload: msg.Payload})
+			continue
+		case Pong, ConnectionKeepAlive:
 			continue
 		}
 
@@ -453,11 +482,12 @@ func (c *Client) handleMessages(conn *websocket.Conn) {
 			select {
 			case ch <- msg:
 			default:
-				// Channel full, skip message
+				// Channel full: drop the message rather than block the reader.
 			}
 
-			// Remove handler on complete
-			if msg.Type == Complete {
+			// error and complete both end a subscription. Deleting the id
+			// means a complete that follows an error is ignored.
+			if msg.Type == Complete || msg.Type == Error {
 				close(ch)
 				delete(c.handlers, msg.ID)
 			}

@@ -378,3 +378,327 @@ func TestConnect_Twice(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "already connected"), "got %v", err)
 }
+
+// recvMsg waits for the next message on a subscription channel. It fails if
+// the channel closes first or nothing arrives within waitLimit.
+func recvMsg(t *testing.T, ch <-chan *Message) *Message {
+	t.Helper()
+	select {
+	case msg, ok := <-ch:
+		require.True(t, ok, "subscription channel closed while waiting for a message")
+		return msg
+	case <-time.After(waitLimit):
+		t.Fatalf("no subscription message within %s", waitLimit)
+		return nil
+	}
+}
+
+// waitClosed drains a subscription channel until it closes, and fails if it
+// is still open after waitLimit.
+func waitClosed(t *testing.T, ch <-chan *Message) {
+	t.Helper()
+	timeout := time.After(waitLimit)
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timeout:
+			t.Fatalf("subscription channel not closed within %s", waitLimit)
+		}
+	}
+}
+
+// assertOpenAndEmpty checks, without waiting, that ch is open and has no
+// message queued.
+func assertOpenAndEmpty(t *testing.T, ch <-chan *Message) {
+	t.Helper()
+	select {
+	case msg, ok := <-ch:
+		if !ok {
+			t.Fatalf("subscription channel was closed, want open")
+		}
+		t.Fatalf("unexpected message on subscription channel: %+v", msg)
+	default:
+	}
+}
+
+// subscribe starts a subscription on c and reads the matching subscribe
+// message on the server side.
+func subscribe(t *testing.T, c *Client, conn *websocket.Conn) (<-chan *Message, string) {
+	t.Helper()
+	ch, id, err := c.Subscribe(context.Background(), "subscription { s }", nil)
+	require.NoError(t, err)
+	msg := readMsg(t, conn)
+	require.Equal(t, Subscribe, msg.Type)
+	require.Equal(t, id, msg.ID)
+	return ch, id
+}
+
+// assertReaderAlive sends a ping from the server and expects a pong back,
+// which proves the client's reader goroutine is still running.
+func assertReaderAlive(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	writeMsg(t, conn, Message{Type: Ping})
+	reply := readMsg(t, conn)
+	assert.Equal(t, Pong, reply.Type, "want pong after ping (reader alive)")
+}
+
+func TestSubscribe_RoutesByID(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+
+	vars := map[string]interface{}{"projectId": "p1"}
+	ch1, id1, err := c.Subscribe(context.Background(), "subscription { a }", vars)
+	require.NoError(t, err)
+	ch2, id2, err := c.Subscribe(context.Background(), "subscription { b }", vars)
+	require.NoError(t, err)
+
+	sub1 := readMsg(t, conn)
+	sub2 := readMsg(t, conn)
+	require.Equal(t, Subscribe, sub1.Type)
+	require.Equal(t, Subscribe, sub2.Type)
+	require.NotEmpty(t, sub1.ID)
+	require.NotEmpty(t, sub2.ID)
+	require.NotEqual(t, sub1.ID, sub2.ID)
+	assert.Equal(t, id1, sub1.ID)
+	assert.Equal(t, id2, sub2.ID)
+
+	var p1 SubscriptionPayload
+	require.NoError(t, json.Unmarshal(sub1.Payload, &p1))
+	assert.Equal(t, "subscription { a }", p1.Query)
+	assert.Equal(t, vars, p1.Variables)
+
+	writeMsg(t, conn, Message{ID: id2, Type: Next, Payload: json.RawMessage(`{"data":{"to":2}}`)})
+	writeMsg(t, conn, Message{ID: id1, Type: Next, Payload: json.RawMessage(`{"data":{"to":1}}`)})
+	writeMsg(t, conn, Message{ID: id1, Type: Complete})
+
+	m := recvMsg(t, ch1)
+	assert.Equal(t, Next, m.Type)
+	assert.JSONEq(t, `{"data":{"to":1}}`, string(m.Payload))
+	m = recvMsg(t, ch1)
+	assert.Equal(t, Complete, m.Type)
+	waitClosed(t, ch1)
+
+	m = recvMsg(t, ch2)
+	assert.Equal(t, Next, m.Type)
+	assert.JSONEq(t, `{"data":{"to":2}}`, string(m.Payload))
+	assertOpenAndEmpty(t, ch2)
+}
+
+func TestSubscribe_ErrorEndsSubscription(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, id := subscribe(t, c, conn)
+
+	writeMsg(t, conn, Message{ID: id, Type: Error, Payload: json.RawMessage(`[{"message":"boom"}]`)})
+
+	// The error alone ends the subscription: the channel closes before any
+	// complete is sent.
+	m := recvMsg(t, ch)
+	assert.Equal(t, Error, m.Type)
+	assert.Contains(t, string(m.Payload), "boom")
+	waitClosed(t, ch)
+
+	// gqlgen sometimes sends complete right after error for the same id.
+	// The client must ignore it (no second close, no panic).
+	writeMsg(t, conn, Message{ID: id, Type: Complete})
+	assertReaderAlive(t, conn)
+}
+
+func TestCollectMessages_ReturnsPayloadsAndErrors(t *testing.T) {
+	type collected struct {
+		msgs []json.RawMessage
+		err  error
+	}
+	collect := func(c *Client) <-chan collected {
+		out := make(chan collected, 1)
+		go func() {
+			msgs, err := c.CollectMessages(context.Background(), "subscription { s }", nil, 4*time.Second)
+			out <- collected{msgs, err}
+		}()
+		return out
+	}
+	waitCollected := func(t *testing.T, out <-chan collected) collected {
+		t.Helper()
+		select {
+		case r := <-out:
+			return r
+		case <-time.After(waitLimit):
+			t.Fatalf("CollectMessages did not return within %s", waitLimit)
+			return collected{}
+		}
+	}
+
+	t.Run("next_then_complete", func(t *testing.T) {
+		srv := newFakeServer(t)
+		c, conn := handshake(t, srv)
+		out := collect(c)
+		sub := readMsg(t, conn)
+		require.Equal(t, Subscribe, sub.Type)
+		writeMsg(t, conn, Message{ID: sub.ID, Type: Next, Payload: json.RawMessage(`{"data":{"n":1}}`)})
+		writeMsg(t, conn, Message{ID: sub.ID, Type: Next, Payload: json.RawMessage(`{"data":{"n":2}}`)})
+		writeMsg(t, conn, Message{ID: sub.ID, Type: Complete})
+
+		r := waitCollected(t, out)
+		require.NoError(t, r.err)
+		require.Len(t, r.msgs, 2)
+		assert.JSONEq(t, `{"data":{"n":1}}`, string(r.msgs[0]))
+		assert.JSONEq(t, `{"data":{"n":2}}`, string(r.msgs[1]))
+	})
+
+	t.Run("error", func(t *testing.T) {
+		srv := newFakeServer(t)
+		c, conn := handshake(t, srv)
+		out := collect(c)
+		sub := readMsg(t, conn)
+		require.Equal(t, Subscribe, sub.Type)
+		writeMsg(t, conn, Message{ID: sub.ID, Type: Error, Payload: json.RawMessage(`[{"message":"boom"}]`)})
+
+		r := waitCollected(t, out)
+		require.Error(t, r.err)
+		assert.Contains(t, r.err.Error(), "subscription error")
+		assert.Contains(t, r.err.Error(), "boom")
+	})
+}
+
+func TestPing_RepliesWithPong(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, id := subscribe(t, c, conn)
+
+	writeMsg(t, conn, Message{Type: Ping, Payload: json.RawMessage(`{"n":7}`)})
+	reply := readMsg(t, conn)
+	assert.Equal(t, Pong, reply.Type)
+	assert.JSONEq(t, `{"n":7}`, string(reply.Payload))
+
+	// pong and ka from the server are ignored; later messages still arrive.
+	writeMsg(t, conn, Message{Type: Pong})
+	writeMsg(t, conn, Message{Type: ConnectionKeepAlive})
+	writeMsg(t, conn, Message{ID: id, Type: Next, Payload: json.RawMessage(`{"data":{"n":1}}`)})
+	m := recvMsg(t, ch)
+	assert.Equal(t, Next, m.Type)
+	assertOpenAndEmpty(t, ch)
+}
+
+func TestUnsubscribe_SendsCompleteAndClosesChannel(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, id := subscribe(t, c, conn)
+
+	require.NoError(t, c.Unsubscribe(id))
+	msg := readMsg(t, conn)
+	assert.Equal(t, Complete, msg.Type)
+	assert.Equal(t, id, msg.ID)
+	waitClosed(t, ch)
+
+	// A late message for the finished id is ignored.
+	writeMsg(t, conn, Message{ID: id, Type: Next, Payload: json.RawMessage(`{"data":{}}`)})
+	assertReaderAlive(t, conn)
+}
+
+func TestClose_IsIdempotent(t *testing.T) {
+	t.Run("never_connected", func(t *testing.T) {
+		assert.NoError(t, NewClient("http://127.0.0.1:1/graphql").Close())
+	})
+
+	t.Run("connected", func(t *testing.T) {
+		srv := newFakeServer(t)
+		c, conn := handshake(t, srv)
+		ch, _ := subscribe(t, c, conn)
+
+		require.NoError(t, c.Close())
+		require.NoError(t, c.Close())
+		waitClosed(t, ch)
+
+		// The server sees a normal close.
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(waitLimit)))
+		_, _, err := conn.ReadMessage()
+		require.Error(t, err)
+		assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "want close 1000, got %v", err)
+
+		_, _, err = c.Subscribe(context.Background(), "subscription { s }", nil)
+		assert.True(t, errors.Is(err, ErrClosed), "Subscribe after Close: want ErrClosed, got %v", err)
+		err = c.Unsubscribe("sub_1")
+		assert.True(t, errors.Is(err, ErrClosed), "Unsubscribe after Close: want ErrClosed, got %v", err)
+		err = connectWithin(t, c, context.Background(), waitLimit)
+		assert.True(t, errors.Is(err, ErrClosed), "Connect after Close: want ErrClosed, got %v", err)
+	})
+}
+
+func TestConnectionDrop_ClosesAllChannels(t *testing.T) {
+	tests := []struct {
+		name string
+		drop func(t *testing.T, conn *websocket.Conn)
+	}{
+		{name: "server_closes", drop: func(t *testing.T, conn *websocket.Conn) {
+			require.NoError(t, conn.Close())
+		}},
+		{name: "invalid_json", drop: func(t *testing.T, conn *websocket.Conn) {
+			require.NoError(t, conn.SetWriteDeadline(time.Now().Add(waitLimit)))
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("not json")))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			c, conn := handshake(t, srv)
+			ch1, _ := subscribe(t, c, conn)
+			ch2, _ := subscribe(t, c, conn)
+
+			tt.drop(t, conn)
+
+			waitClosed(t, ch1)
+			waitClosed(t, ch2)
+		})
+	}
+}
+
+func TestSubscribe_AfterDropReturnsErrClosed(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, _ := subscribe(t, c, conn)
+
+	require.NoError(t, conn.Close())
+	waitClosed(t, ch)
+
+	_, _, err := c.Subscribe(context.Background(), "subscription { s }", nil)
+	assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed, got %v", err)
+}
+
+func TestClose_ConcurrentWithServerDrop(t *testing.T) {
+	srv := newFakeServer(t)
+	for i := 0; i < 50; i++ {
+		c, conn := handshake(t, srv)
+		ch, _ := subscribe(t, c, conn)
+
+		var wg sync.WaitGroup
+		var closeErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = conn.Close() }()
+		go func() { defer wg.Done(); closeErr = c.Close() }()
+
+		finished := make(chan struct{})
+		go func() { wg.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(waitLimit):
+			t.Fatalf("iteration %d: Close and server drop did not finish within %s", i, waitLimit)
+		}
+
+		require.NoError(t, closeErr, "iteration %d", i)
+		waitClosed(t, ch)
+	}
+}
+
+func TestReader_FullBufferDoesNotBlockPong(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	_, id := subscribe(t, c, conn) // never read
+
+	for i := 0; i < 150; i++ {
+		writeMsg(t, conn, Message{ID: id, Type: Next, Payload: json.RawMessage(fmt.Sprintf(`{"data":{"n":%d}}`, i))})
+	}
+	assertReaderAlive(t, conn)
+}
