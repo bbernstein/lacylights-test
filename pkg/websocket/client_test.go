@@ -201,6 +201,9 @@ func TestNewClient_Endpoint(t *testing.T) {
 	}{
 		{name: "http becomes ws", endpoint: "http://h/graphql", want: "ws://h/graphql"},
 		{name: "https becomes wss", endpoint: "https://h/graphql", want: "wss://h/graphql"},
+		{name: "only the scheme changes", endpoint: "https://h/graphql?next=http://x", want: "wss://h/graphql?next=http://x"},
+		{name: "http inside an http URL is kept", endpoint: "http://h/graphql?next=https://x", want: "ws://h/graphql?next=https://x"},
+		{name: "ws stays ws", endpoint: "ws://h/graphql", want: "ws://h/graphql"},
 		{name: "empty uses GRAPHQL_ENDPOINT", endpoint: "", env: "http://e:1/graphql", want: "ws://e:1/graphql"},
 		{name: "empty with empty env uses default", endpoint: "", env: "", want: "ws://localhost:4001/graphql"},
 	}
@@ -595,6 +598,50 @@ func TestUnsubscribe_SendsCompleteAndClosesChannel(t *testing.T) {
 
 	// A late message for the finished id is ignored.
 	writeMsg(t, conn, Message{ID: id, Type: Next, Payload: json.RawMessage(`{"data":{}}`)})
+	assertReaderAlive(t, conn)
+}
+
+// TestUnsubscribe_EndedSubscriptionSendsNothing checks that Unsubscribe on a
+// subscription the server already ended, or on an id that is not active,
+// returns nil and writes nothing.
+func TestUnsubscribe_EndedSubscriptionSendsNothing(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, id := subscribe(t, c, conn)
+
+	writeMsg(t, conn, Message{ID: id, Type: Complete})
+	waitClosed(t, ch)
+
+	require.NoError(t, c.Unsubscribe(id), "already ended by the server")
+	require.NoError(t, c.Unsubscribe(id), "a second call")
+	require.NoError(t, c.Unsubscribe("unknown"), "an unknown id")
+	// The next message the server reads is the pong, not a complete.
+	assertReaderAlive(t, conn)
+}
+
+// TestCollectMessages_CompleteSendsNoExtraComplete checks that when the
+// server ends the subscription, CollectMessages does not send a complete
+// back for it.
+func TestCollectMessages_CompleteSendsNoExtraComplete(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+
+	out := make(chan error, 1)
+	go func() {
+		_, err := c.CollectMessages(context.Background(), "subscription { s }", nil, time.Minute)
+		out <- err
+	}()
+
+	sub := readMsg(t, conn)
+	require.Equal(t, Subscribe, sub.Type)
+	writeMsg(t, conn, Message{ID: sub.ID, Type: Complete})
+	select {
+	case err := <-out:
+		require.NoError(t, err)
+	case <-time.After(waitLimit):
+		t.Fatalf("CollectMessages did not return within %s", waitLimit)
+	}
+	// The next message the server reads is the pong, not a complete.
 	assertReaderAlive(t, conn)
 }
 

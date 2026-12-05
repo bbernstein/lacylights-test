@@ -103,7 +103,8 @@ type SubscriptionPayload struct {
 
 // NewClient creates a new WebSocket client for GraphQL subscriptions.
 // An empty endpoint falls back to GRAPHQL_ENDPOINT, then to
-// http://localhost:4001/graphql. http:// and https:// become ws:// and wss://.
+// http://localhost:4001/graphql. A leading http:// or https:// becomes ws://
+// or wss://; the rest of the URL is not changed.
 func NewClient(endpoint string, opts ...ClientOption) *Client {
 	if endpoint == "" {
 		endpoint = os.Getenv("GRAPHQL_ENDPOINT")
@@ -112,9 +113,14 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 		endpoint = "http://localhost:4001/graphql"
 	}
 
-	// Convert HTTP URL to WebSocket URL
-	wsEndpoint := strings.Replace(endpoint, "http://", "ws://", 1)
-	wsEndpoint = strings.Replace(wsEndpoint, "https://", "wss://", 1)
+	// Convert the HTTP scheme to the WebSocket scheme. Only the prefix is
+	// rewritten, so an http:// inside the path or query stays as it is.
+	wsEndpoint := endpoint
+	if rest, ok := strings.CutPrefix(endpoint, "https://"); ok {
+		wsEndpoint = "wss://" + rest
+	} else if rest, ok := strings.CutPrefix(endpoint, "http://"); ok {
+		wsEndpoint = "ws://" + rest
+	}
 
 	c := &Client{
 		endpoint:     wsEndpoint,
@@ -346,7 +352,9 @@ func (c *Client) Close() error {
 
 	c.closeOnce.Do(func() {
 		// WriteControl may run alongside other writes, so writeMu is not
-		// taken: Close must not wait behind a write that is stuck.
+		// taken. If a write is stuck, WriteControl still waits for gorilla's
+		// own write lock, but only until its 1s deadline; then the socket is
+		// closed anyway (no close frame is sent in that case).
 		_ = conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
 			time.Now().Add(time.Second))
@@ -418,7 +426,9 @@ func (c *Client) Subscribe(ctx context.Context, query string, variables map[stri
 // Unsubscribe stops a subscription: it closes the subscription's channel
 // and sends complete to the server. After Close or a dropped connection it
 // returns ErrClosed. Before Connect has finished it returns a "not
-// connected" error and sends nothing.
+// connected" error and sends nothing. If the subscription has already ended
+// (the server sent complete or error, or Unsubscribe already ran) or the id
+// is unknown, it returns nil and sends nothing.
 func (c *Client) Unsubscribe(id string) error {
 	msg := Message{
 		ID:   id,
@@ -426,7 +436,8 @@ func (c *Client) Unsubscribe(id string) error {
 	}
 
 	c.mu.Lock()
-	if ch, ok := c.handlers[id]; ok {
+	ch, active := c.handlers[id]
+	if active {
 		close(ch)
 		delete(c.handlers, id)
 	}
@@ -439,6 +450,11 @@ func (c *Client) Unsubscribe(id string) error {
 	if !connected {
 		// During a handshake only the handshake may write to the socket.
 		return errors.New("websocket: not connected")
+	}
+	if !active {
+		// The server has already ended it, or it was never ours: the server
+		// needs no complete for it.
+		return nil
 	}
 	return c.sendMessage(&msg)
 }
