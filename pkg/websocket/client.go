@@ -65,6 +65,10 @@ type Client struct {
 	writeMu sync.Mutex
 
 	closeOnce sync.Once
+
+	// handshakeHook, if set, runs just before the named handshake step.
+	// Tests use it to run Close at an exact point. It is nil in normal use.
+	handshakeHook func(step string)
 }
 
 // ClientOption configures a Client.
@@ -200,8 +204,9 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		// Same goroutine as the read below, so this is allowed.
+		c.beforeStep("setting read deadline")
 		if err := conn.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
-			return fail(fmt.Errorf("failed to set read deadline: %w", err))
+			return fail(c.handshakeError(ctx, "setting read deadline", fmt.Errorf("failed to set read deadline: %w", err)))
 		}
 	}
 
@@ -215,8 +220,9 @@ func (c *Client) Connect(ctx context.Context) error {
 		return fail(fmt.Errorf("waiting for connection_ack: %w", ctx.Err()))
 	}
 
+	c.beforeStep("clearing read deadline")
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
-		return fail(fmt.Errorf("failed to clear read deadline: %w", err))
+		return fail(c.handshakeError(ctx, "clearing read deadline", fmt.Errorf("failed to clear read deadline: %w", err)))
 	}
 
 	// One critical section, so Close never sees connected with a nil done.
@@ -255,6 +261,13 @@ func (c *Client) handshakeError(ctx context.Context, step string, err error) err
 		return fmt.Errorf("%s: %w", step, ErrClosed)
 	}
 	return err
+}
+
+// beforeStep runs the test hook, if one is set, before a handshake step.
+func (c *Client) beforeStep(step string) {
+	if c.handshakeHook != nil {
+		c.handshakeHook(step)
+	}
 }
 
 // beginConnect reports whether Connect may start and, if so, marks a

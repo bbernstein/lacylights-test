@@ -1054,3 +1054,70 @@ func TestCollectMessages_UnsubscribeReturnsNil(t *testing.T) {
 		t.Fatalf("CollectMessages did not return within %s", waitLimit)
 	}
 }
+
+// TestConnect_DeadlineStepsReportCause checks that a failure while setting or
+// clearing the handshake read deadline still reports the real cause. When
+// Close runs (or ctx ends) just before one of these steps, the socket is
+// already closed, so the deadline call fails. Connect must then return an
+// error that wraps ErrClosed (or ctx.Err()), as its doc promises, and not a
+// bare "use of closed network connection".
+func TestConnect_DeadlineStepsReportCause(t *testing.T) {
+	cases := []struct {
+		name   string
+		step   string
+		cancel bool // end ctx (and close the socket, as the AfterFunc would) instead of Close
+		want   error
+	}{
+		{name: "close_before_set", step: "setting read deadline", want: ErrClosed},
+		{name: "cancel_before_set", step: "setting read deadline", cancel: true, want: context.Canceled},
+		{name: "close_before_clear", step: "clearing read deadline", want: ErrClosed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeServer(t)
+			c := NewClient(srv.URL())
+
+			result := srv.serve(func(conn *websocket.Conn) error {
+				if _, err := readMsgErr(conn); err != nil {
+					return err
+				}
+				if err := writeMsgErr(conn, Message{Type: ConnectionAck}); err != nil {
+					return err
+				}
+				// Wait until the client closes the socket.
+				_, _ = readMsgErr(conn)
+				return nil
+			})
+
+			// No deadline, so Connect sets its own read deadline.
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			hookRan := false
+			c.handshakeHook = func(step string) {
+				if step != tc.step {
+					return
+				}
+				hookRan = true
+				if !tc.cancel {
+					_ = c.Close()
+					return
+				}
+				cancel()
+				// The AfterFunc closes the socket in its own goroutine. Close
+				// it here too, so the deadline call fails every time.
+				c.mu.Lock()
+				conn := c.conn
+				c.mu.Unlock()
+				_ = conn.Close()
+			}
+
+			err := connectWithin(t, c, ctx, waitLimit)
+			require.Error(t, err)
+			assert.True(t, hookRan, "the hook for %q did not run", tc.step)
+			assert.True(t, errors.Is(err, tc.want), "want %v in the chain, got %v", tc.want, err)
+			assert.True(t, strings.HasPrefix(err.Error(), tc.step+": "), "error should name the step, got %v", err)
+			waitServe(t, result)
+		})
+	}
+}
