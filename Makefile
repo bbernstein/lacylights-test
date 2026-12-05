@@ -16,7 +16,7 @@ ARTNET_CONTRACT_PKGS := ./contracts/dmx/... ./contracts/fade/... ./contracts/eff
 CI_CONTRACT_PKGS = $(filter-out $(shell $(GO) list $(ARTNET_CONTRACT_PKGS)),$(shell $(GO) list ./contracts/...))
 
 .PHONY: all build clean test test-ci test-all test-workflows test-pkg check-workflow-drift test-contracts test-contracts-go \
-        test-dmx test-fade test-effects test-preview test-settings test-undo test-dataexport lint help deps \
+        test-dmx test-fade test-effects test-artnet test-preview test-settings test-undo test-dataexport lint help deps \
         start-go-server stop-go-server wait-for-server test-load run-load-tests \
         e2e e2e-ui e2e-setup e2e-headed list-ci-contracts list-artnet-contracts
 
@@ -91,6 +91,14 @@ test-effects:
 	@echo "Running effects contract tests..."
 	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) ARTNET_BROADCAST=127.0.0.1 \
 		$(GO) test $(GOFLAGS) ./contracts/effects/...
+
+# =============================================================================
+# ART-NET CONTRACT TESTS (dmx, fade, effects together)
+# =============================================================================
+
+## test-artnet: Run ARTNET_CONTRACT_PKGS; needs a server with Art-Net on, broadcasting to 127.0.0.1; fails on any skipped test
+test-artnet:
+	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) GO=$(GO) ./scripts/run-artnet-contracts.sh $(ARTNET_CONTRACT_PKGS)
 
 # =============================================================================
 # PREVIEW TESTS
@@ -243,6 +251,7 @@ help:
 	@echo "Test targets:"
 	@echo "  test      - Run all contract tests (requires server with Art-Net on localhost)"
 	@echo "  test-ci   - Run CI-safe tests (no Art-Net capture required)"
+	@echo "  test-artnet - Run Art-Net contract tests (server broadcasting to 127.0.0.1); fails on any skip"
 	@echo "  test-all  - Run all tests including integration tests"
 
 # =============================================================================
