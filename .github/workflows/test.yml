@@ -78,6 +78,12 @@ jobs:
         continue-on-error: true
         run: make test-workflows
 
+      # Same reason: the pkg/ unit tests need no server, so a failed server build or start must not
+      # hide them. make test-ci runs them again.
+      - name: pkg/ unit tests (no server)
+        continue-on-error: true
+        run: make test-pkg
+
       - name: Build lacylights-go server
         working-directory: lacylights-go
         run: |

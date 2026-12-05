@@ -70,7 +70,9 @@ type Client struct {
 type ClientOption func(*Client)
 
 // WithInitPayload sets the JSON payload sent with connection_init. Servers
-// read connection parameters from it, for example an "Authorization" value.
+// read connection parameters from it. With auth on, lacylights-go reads an
+// "Authorization": "Bearer <token>" value from it (WebsocketInitFunc in its
+// internal/middleware/auth.go).
 // The map's keys and values are sent unchanged. The map is copied (top level
 // only), so changing it after NewClient does not change what Connect sends.
 // Without this option (or with a nil map), connection_init has no payload.
@@ -187,23 +189,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	// whyFailed reports the cause of a failed handshake step: the context
-	// ending, or Close (which closes the socket), before the step's own error.
-	whyFailed := func(err error) error {
-		if ctx.Err() != nil {
-			return fmt.Errorf("waiting for connection_ack: %w", ctx.Err())
-		}
-		c.mu.Lock()
-		closed := c.closed
-		c.mu.Unlock()
-		if closed {
-			return fmt.Errorf("waiting for connection_ack: %w", ErrClosed)
-		}
-		return err
-	}
-
 	if err := c.sendMessage(&Message{Type: ConnectionInit, Payload: initPayload}); err != nil {
-		return fail(whyFailed(fmt.Errorf("failed to send connection_init: %w", err)))
+		return fail(c.handshakeError(ctx, "sending connection_init", fmt.Errorf("failed to send connection_init: %w", err)))
 	}
 
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -214,7 +201,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 
 	if err := c.waitForAck(conn); err != nil {
-		return fail(whyFailed(err))
+		return fail(c.handshakeError(ctx, "waiting for connection_ack", err))
 	}
 
 	// If the AfterFunc already started, the socket is (or soon will be)
@@ -245,6 +232,23 @@ func (c *Client) Connect(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// handshakeError reports why a handshake step failed. If ctx has ended, or
+// Close ran (both close the socket), that is the real cause, so the error
+// names the step and wraps ctx.Err() or ErrClosed. Otherwise it returns the
+// step's own error unchanged.
+func (c *Client) handshakeError(ctx context.Context, step string, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", step, ctx.Err())
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return fmt.Errorf("%s: %w", step, ErrClosed)
+	}
+	return err
 }
 
 // checkCanConnect reports whether Connect may start.
@@ -401,7 +405,11 @@ func (c *Client) Unsubscribe(id string) error {
 	return c.sendMessage(&msg)
 }
 
-// CollectMessages collects subscription messages for a duration.
+// CollectMessages subscribes and collects the payloads of next messages
+// until duration passes, ctx ends, or the subscription ends. It returns nil
+// after duration or a complete message, an error for an error message,
+// ctx.Err() when ctx ends, and ErrClosed when the connection ends first
+// (the messages collected so far are returned too).
 func (c *Client) CollectMessages(ctx context.Context, query string, variables map[string]interface{}, duration time.Duration) ([]json.RawMessage, error) {
 	ch, id, err := c.Subscribe(ctx, query, variables)
 	if err != nil {
@@ -421,7 +429,8 @@ func (c *Client) CollectMessages(ctx context.Context, query string, variables ma
 			return messages, nil
 		case msg, ok := <-ch:
 			if !ok {
-				return messages, nil
+				// Closed without error or complete: the connection ended.
+				return messages, ErrClosed
 			}
 			switch msg.Type {
 			case Next:

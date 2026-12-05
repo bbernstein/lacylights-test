@@ -845,3 +845,129 @@ func TestWriteFailure_EndsConnection(t *testing.T) {
 	_, _, err = c.Subscribe(context.Background(), "subscription { s }", nil)
 	assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed, got %v", err)
 }
+
+func TestCollectMessages_ConnectionDropReturnsErrClosed(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+
+	type collected struct {
+		msgs []json.RawMessage
+		err  error
+	}
+	out := make(chan collected, 1)
+	go func() {
+		msgs, err := c.CollectMessages(context.Background(), "subscription { s }", nil, 4*time.Second)
+		out <- collected{msgs, err}
+	}()
+
+	sub := readMsg(t, conn)
+	require.Equal(t, Subscribe, sub.Type)
+	writeMsg(t, conn, Message{ID: sub.ID, Type: Next, Payload: json.RawMessage(`{"data":{"n":1}}`)})
+	// The server drops the connection before complete.
+	require.NoError(t, conn.Close())
+
+	select {
+	case r := <-out:
+		assert.True(t, errors.Is(r.err, ErrClosed), "want ErrClosed, got %v", r.err)
+		require.Len(t, r.msgs, 1, "the messages that arrived before the drop are returned")
+		assert.JSONEq(t, `{"data":{"n":1}}`, string(r.msgs[0]))
+	case <-time.After(waitLimit):
+		t.Fatalf("CollectMessages did not return within %s", waitLimit)
+	}
+}
+
+func TestHandshakeError_NamesStep(t *testing.T) {
+	stepErr := errors.New("write: use of closed network connection")
+
+	t.Run("context_ended", func(t *testing.T) {
+		c := NewClient("http://h/graphql")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := c.handshakeError(ctx, "sending connection_init", stepErr)
+		assert.True(t, errors.Is(err, context.Canceled), "want context.Canceled, got %v", err)
+		assert.Equal(t, "sending connection_init: context canceled", err.Error())
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		c := NewClient("http://h/graphql")
+		require.NoError(t, c.Close())
+		err := c.handshakeError(context.Background(), "sending connection_init", stepErr)
+		assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed, got %v", err)
+		assert.True(t, strings.HasPrefix(err.Error(), "sending connection_init: "), "got %v", err)
+	})
+
+	t.Run("step_error", func(t *testing.T) {
+		c := NewClient("http://h/graphql")
+		err := c.handshakeError(context.Background(), "sending connection_init", stepErr)
+		assert.Equal(t, stepErr, err, "without ctx or Close, the step's own error is returned")
+	})
+}
+
+// TestConnect_RetryAfterFailure checks the documented rule that a failed
+// Connect leaves the client unconnected, so Connect can be tried again.
+func TestConnect_RetryAfterFailure(t *testing.T) {
+	srv := newFakeServer(t)
+	c := NewClient(srv.URL())
+
+	// First attempt: the server never acks, and ctx ends.
+	first := srv.serve(func(conn *websocket.Conn) error {
+		if _, err := readMsgErr(conn); err != nil {
+			return err
+		}
+		_, _ = readMsgErr(conn) // returns when the client closes the socket
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := connectWithin(t, c, ctx, waitLimit)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, context.DeadlineExceeded), "first attempt: want DeadlineExceeded, got %v", err)
+	waitServe(t, first)
+
+	// Second attempt on the same client succeeds.
+	second := srv.serve(func(conn *websocket.Conn) error {
+		msg, err := readMsgErr(conn)
+		if err != nil {
+			return err
+		}
+		if msg.Type != ConnectionInit {
+			return fmt.Errorf("want connection_init, got %s", msg.Type)
+		}
+		return writeMsgErr(conn, Message{Type: ConnectionAck})
+	})
+	require.NoError(t, connectWithin(t, c, context.Background(), waitLimit), "Connect after a failed Connect")
+	waitServe(t, second)
+}
+
+func TestSubscribe_NotConnected(t *testing.T) {
+	t.Run("before_connect", func(t *testing.T) {
+		c := NewClient("http://h/graphql")
+		ch, id, err := c.Subscribe(context.Background(), "subscription { s }", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not connected")
+		assert.False(t, errors.Is(err, ErrClosed), "a client that never connected is not closed")
+		assert.Nil(t, ch)
+		assert.Empty(t, id)
+	})
+
+	t.Run("during_handshake", func(t *testing.T) {
+		srv := newFakeServer(t)
+		c := NewClient(srv.URL())
+		result := startConnect(c, context.Background())
+		conn := srv.accept(t)
+		require.Equal(t, ConnectionInit, readMsg(t, conn).Type)
+
+		// The socket is open but there is no ack yet, so Subscribe must
+		// refuse and send nothing.
+		ch, id, err := c.Subscribe(context.Background(), "subscription { s }", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not connected")
+		assert.Nil(t, ch)
+		assert.Empty(t, id)
+
+		writeMsg(t, conn, Message{Type: ConnectionAck})
+		require.NoError(t, waitConnect(t, c, result, waitLimit))
+		// The next message the server reads is the pong, not a subscribe.
+		assertReaderAlive(t, conn)
+	})
+}

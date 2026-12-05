@@ -165,7 +165,7 @@ test-ci:
 test-workflows:
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/...
 
-## test-pkg: Unit tests for the shared pkg/ helpers (no server; race detector on)
+## test-pkg: Unit tests for the shared pkg/ helpers (no server; -race, so it needs cgo and a C compiler)
 test-pkg:
 	@# GRAPHQL_ENDPOINT is cleared: the pkg/graphql tests check the default endpoint.
 	@# -race needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
@@ -182,8 +182,13 @@ check-workflow-drift:
 ## test-all: Run all tests including integration tests
 test-all:
 	@echo "Running all tests including integration..."
+	@# The pkg/ unit tests run through test-pkg, which clears GRAPHQL_ENDPOINT (the pkg/graphql
+	@# tests check the default endpoint). Both parts always run; the target fails if either does.
+	status=0; \
 	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) \
-		$(GO) test $(GOFLAGS) -p 1 ./...
+		$(GO) test $(GOFLAGS) -p 1 $$($(GO) list ./... | grep -v '/pkg/') || status=1; \
+	$(MAKE) test-pkg || status=1; \
+	exit $$status
 
 # =============================================================================
 # LINT
