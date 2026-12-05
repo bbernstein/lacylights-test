@@ -183,10 +183,12 @@ check-workflow-drift:
 test-all:
 	@echo "Running all tests including integration..."
 	@# The pkg/ unit tests run through test-pkg, which clears GRAPHQL_ENDPOINT (the pkg/graphql
-	@# tests check the default endpoint). Both parts always run; the target fails if either does.
+	@# tests check the default endpoint). Only the module's top-level pkg/ tree is left out of the
+	@# first part, because that is exactly what test-pkg runs. Both parts always run; the target
+	@# fails if either does.
 	status=0; \
 	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) \
-		$(GO) test $(GOFLAGS) -p 1 $$($(GO) list ./... | grep -v '/pkg/') || status=1; \
+		$(GO) test $(GOFLAGS) -p 1 $$($(GO) list ./... | grep -v '^github.com/bbernstein/lacylights-test/pkg/') || status=1; \
 	$(MAKE) test-pkg || status=1; \
 	exit $$status
 
