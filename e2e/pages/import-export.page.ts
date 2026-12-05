@@ -78,6 +78,10 @@ export class ImportExportPage extends BasePage {
    * Leaves the format select on Auto-detect and checks the exact preview
    * line before clicking Import, so a file that would be read in the wrong
    * format fails here. Returns the import result box once it is visible.
+   *
+   * If the import fails, the panel shows an error box (role="alert") instead
+   * of the result box. This then fails at once with the error's text, rather
+   * than after the full wait with only "not visible".
    */
   async importFile(file: UploadFile, expectedFormat: ProjectFormatName): Promise<Locator> {
     const importSection = this.section("import");
@@ -91,7 +95,12 @@ export class ImportExportPage extends BasePage {
     );
     await importSection.getByRole("button", { name: "Import", exact: true }).click();
     const result = this.importResult();
-    await expect(result).toBeVisible({ timeout: 20000 });
+    const errorBox = importSection.getByRole("alert");
+    await expect(result.or(errorBox).first()).toBeVisible({ timeout: 20000 });
+    if (await errorBox.isVisible()) {
+      throw new Error(`Import of ${file.name} failed: ${await errorBox.innerText()}`);
+    }
+    await expect(result).toBeVisible();
     return result;
   }
 
@@ -99,10 +108,27 @@ export class ImportExportPage extends BasePage {
    * Click a control that starts a browser download and return the suggested
    * file name and the path of the saved file. It does not read the file, so
    * it also works for binary downloads (for example .xlsx).
+   *
+   * If `errorBox` is given and it appears before the download starts, this
+   * fails at once with its text, rather than after the full wait for a
+   * download that will never come.
    */
-  async captureDownload(trigger: Locator): Promise<{ filename: string; filePath: string }> {
+  async captureDownload(
+    trigger: Locator,
+    errorBox?: Locator
+  ): Promise<{ filename: string; filePath: string }> {
+    const downloadEvent = this.page.waitForEvent("download");
     const [download] = await Promise.all([
-      this.page.waitForEvent("download"),
+      errorBox
+        ? Promise.race([
+            downloadEvent,
+            // timeout 0: wait as long as the download does; only an error
+            // box that really appears may win the race.
+            errorBox.waitFor({ state: "visible", timeout: 0 }).then(async () => {
+              throw new Error(`Download failed: ${await errorBox.innerText()}`);
+            }),
+          ])
+        : downloadEvent,
       trigger.click(),
     ]);
     return { filename: download.suggestedFilename(), filePath: await download.path() };
@@ -121,7 +147,8 @@ export class ImportExportPage extends BasePage {
     await select.selectOption(projectId);
     await expect(select).toHaveValue(projectId);
     const { filename, filePath } = await this.captureDownload(
-      this.section("export").getByRole("button", { name: `Export as ${format}` })
+      this.section("export").getByRole("button", { name: `Export as ${format}` }),
+      this.section("export").getByRole("alert")
     );
     return { filename, content: fs.readFileSync(filePath, "utf-8") };
   }

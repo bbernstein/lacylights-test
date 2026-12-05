@@ -5,4 +5,4 @@ These two files are byte-for-byte copies of `internal/services/import_eos/testda
 - `basic_cues.asc` imports with known counts: 2 fixtures, 5 looks, 2 cue lists, 5 cues.
 - `unknown_directive.asc` gives the same six "skipped" warnings on every import (effect, submaster, partition, magic sheet, action trigger, curve).
 
-The Import / Export spec renames each file when it uploads it, so the project it creates is named `E2E Test IE …` and is removed by the test's own cleanup (and by global setup's `E2E Test ` cleanup as a backstop).
+The Import / Export spec renames each file when it uploads it, so the project it creates is named `E2E Test IE …` and is deleted by the test's own cleanup (and by global setup's `E2E Test ` cleanup as a backstop). Both use `deleteProject`, which is a soft delete: on a long-lived local backend the projects stay restorable under Deleted projects, the same as for every other spec.

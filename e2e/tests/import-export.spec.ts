@@ -50,32 +50,31 @@ function readFixture(name: "basic_cues.asc" | "unknown_directive.asc"): Buffer {
   return fs.readFileSync(path.join(__dirname, "../fixtures/eos", name));
 }
 
-interface ProjectSummary {
-  id: string;
+interface ProjectCounts {
   fixtureCount: number;
   lookCount: number;
   cueListCount: number;
   cueLists: Array<{ cues: Array<{ id: string }> }>;
 }
 
-/** All projects whose name is exactly `name`. Throws on GraphQL errors. */
-async function findProjectsByName(name: string): Promise<ProjectSummary[]> {
-  const res = await graphql<{ projects: Array<ProjectSummary & { name: string }> }>(`
+/**
+ * Ids of all projects whose name is exactly `name`. Throws on GraphQL errors.
+ * It asks only for ids and names, so it stays cheap on a database that holds
+ * large shows.
+ */
+async function findProjectIdsByName(name: string): Promise<string[]> {
+  const res = await graphql<{ projects: Array<{ id: string; name: string }> }>(`
     query {
       projects {
         id
         name
-        fixtureCount
-        lookCount
-        cueListCount
-        cueLists { cues { id } }
       }
     }
   `);
   if (res.errors?.length || !res.data) {
     throw new Error(`projects query failed: ${JSON.stringify(res.errors)}`);
   }
-  return res.data.projects.filter((p) => p.name === name);
+  return res.data.projects.filter((p) => p.name === name).map((p) => p.id);
 }
 
 /**
@@ -86,9 +85,25 @@ async function expectProjectCounts(
   name: string,
   want: { fixtures: number; looks: number; cueLists: number; cues: number }
 ): Promise<string> {
-  const matches = await findProjectsByName(name);
-  expect(matches, `projects named "${name}"`).toHaveLength(1);
-  const p = matches[0];
+  const ids = await findProjectIdsByName(name);
+  expect(ids, `projects named "${name}"`).toHaveLength(1);
+  const res = await graphql<{ project: ProjectCounts | null }>(
+    `
+      query ($id: ID!) {
+        project(id: $id) {
+          fixtureCount
+          lookCount
+          cueListCount
+          cueLists { cues { id } }
+        }
+      }
+    `,
+    { id: ids[0] }
+  );
+  if (res.errors?.length || !res.data?.project) {
+    throw new Error(`project query for "${name}" failed: ${JSON.stringify(res.errors)}`);
+  }
+  const p = res.data.project;
   const cues = p.cueLists.reduce((n, cl) => n + cl.cues.length, 0);
   expect({
     fixtures: p.fixtureCount,
@@ -96,7 +111,7 @@ async function expectProjectCounts(
     cueLists: p.cueListCount,
     cues,
   }).toEqual(want);
-  return p.id;
+  return ids[0];
 }
 
 test.describe("Import / Export", () => {
@@ -130,21 +145,21 @@ test.describe("Import / Export", () => {
 
   test.afterAll(async () => {
     for (const name of Object.values(NAMES)) {
-      let matches: ProjectSummary[] = [];
+      let ids: string[] = [];
       try {
-        matches = await findProjectsByName(name);
+        ids = await findProjectIdsByName(name);
       } catch (err) {
         console.warn(`Cleanup: could not list projects named "${name}": ${err}`);
         continue;
       }
-      for (const p of matches) {
+      for (const id of ids) {
         try {
-          const res = await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id: p.id });
+          const res = await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id });
           if (res.errors?.length) {
-            console.warn(`Cleanup: deleting "${name}" (${p.id}) failed: ${JSON.stringify(res.errors)}`);
+            console.warn(`Cleanup: deleting "${name}" (${id}) failed: ${JSON.stringify(res.errors)}`);
           }
         } catch (err) {
-          console.warn(`Cleanup: deleting "${name}" (${p.id}) failed: ${err}`);
+          console.warn(`Cleanup: deleting "${name}" (${id}) failed: ${err}`);
         }
       }
     }
@@ -280,6 +295,10 @@ test.describe("Import / Export", () => {
     for (const id of [sourceId, eosProjectId]) {
       await ie.open(`section=export&project=${id}`);
       await expect(ie.section("export")).toHaveClass(/ring-2/);
+      // Only the linked section is highlighted.
+      for (const other of ["import", "fixtures", "data"] as const) {
+        await expect(ie.section(other)).not.toHaveClass(/ring-2/);
+      }
       await expect(ie.exportProjectSelect()).toHaveValue(id);
     }
   });
