@@ -14,8 +14,9 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  *
  * Drives the real /import-export page against a real backend: export a
  * project as LacyLights JSON and import it again as a new project, import
- * ETC Eos files (counts and grouped warnings), export ETC Eos ASCII, and
- * open the export section by deep link (?section=export&project=<id>).
+ * ETC Eos files (counts and grouped warnings), export ETC Eos ASCII, open
+ * the export section by deep link (?section=export&project=<id>), and show
+ * the error for a broken file.
  *
  * - The source project is seeded over GraphQL in beforeAll (an ETC Eos
  *   import of basic_cues.asc), so its counts are known and no other spec
@@ -36,6 +37,7 @@ const NAMES = {
   reimport: `E2E Test IE Reimport ${SUFFIX}`,
   eos: `E2E Test IE Eos ${SUFFIX}`,
   notices: `E2E Test IE Notices ${SUFFIX}`,
+  bad: `E2E Test IE Bad ${SUFFIX}`,
 };
 
 /** Id of the seeded source project (set in beforeAll). */
@@ -294,6 +296,9 @@ test.describe("Import / Export", () => {
     // come from the default selection. Each pass is a fresh page load.
     for (const id of [sourceId, eosProjectId]) {
       await ie.open(`section=export&project=${id}`);
+      // fe marks the linked section only with this class (ImportExportPage.tsx:
+      // `params.section === section.id ? 'ring-2 ring-blue-500' : ''`); there is
+      // no data or aria attribute for it. If fe restyles, update this check.
       await expect(ie.section("export")).toHaveClass(/ring-2/);
       // Only the linked section is highlighted.
       for (const other of ["import", "fixtures", "data"] as const) {
@@ -301,5 +306,23 @@ test.describe("Import / Export", () => {
       }
       await expect(ie.exportProjectSelect()).toHaveValue(id);
     }
+  });
+
+  test("8. a broken JSON file shows the import error and creates no project", async ({ page }) => {
+    const ie = new ImportExportPage(page);
+    await ie.open();
+    // Cut off mid-object, so the backend cannot parse it. The name inside is
+    // NAMES.bad, so afterAll would clean up a project if one were created.
+    const broken = `{"version":"1.0","project":{"name":${JSON.stringify(NAMES.bad)}},"fixtureInstances":[`;
+    // importFile fails at once with the panel's error text (role="alert").
+    await expect(
+      ie.importFile(
+        { name: `${NAMES.bad}.json`, mimeType: "application/json", buffer: Buffer.from(broken) },
+        "LacyLights (.json)"
+      )
+    ).rejects.toThrow(/Failed to import project/);
+    await expect(ie.section("import").getByRole("alert")).toContainText("Failed to import project");
+    await expect(ie.importResult()).toHaveCount(0);
+    expect(await findProjectIdsByName(NAMES.bad), `projects named "${NAMES.bad}"`).toEqual([]);
   });
 });

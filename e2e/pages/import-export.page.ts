@@ -112,11 +112,21 @@ export class ImportExportPage extends BasePage {
    * If `errorBox` is given and it appears before the download starts, this
    * fails at once with its text, rather than after the full wait for a
    * download that will never come.
+   *
+   * The error box must not be showing before the click (for example, left
+   * over from an earlier failed download on the same page). It would win the
+   * race at once with old text, so this fails first with a clear message.
    */
   async captureDownload(
     trigger: Locator,
     errorBox?: Locator
   ): Promise<{ filename: string; filePath: string }> {
+    if (errorBox && (await errorBox.isVisible())) {
+      throw new Error(
+        "captureDownload: an error box is already showing before the click " +
+          `("${await errorBox.innerText()}"). Reload the page before downloading again.`
+      );
+    }
     const downloadEvent = this.page.waitForEvent("download");
     const [download] = await Promise.all([
       errorBox
