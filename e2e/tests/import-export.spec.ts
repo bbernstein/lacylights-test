@@ -13,7 +13,9 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  * LacyLights E2E: Import / Export page
  *
  * Drives the real /import-export page against a real backend: export a
- * project as LacyLights JSON and import it again as a new project.
+ * project as LacyLights JSON and import it again as a new project, import
+ * ETC Eos files (counts and grouped warnings), export ETC Eos ASCII, and
+ * open the export section by deep link (?section=export&project=<id>).
  *
  * - The source project is seeded over GraphQL in beforeAll (an ETC Eos
  *   import of basic_cues.asc), so its counts are known and no other spec
@@ -40,6 +42,8 @@ const NAMES = {
 let sourceId: string;
 /** Text of the JSON file downloaded in test 2 (used by test 3). */
 let exportedJson: string;
+/** Id of the project created by the Eos import in test 4 (used by tests 6 and 7). */
+let eosProjectId: string;
 
 /** Read one of the Eos sample files in e2e/fixtures/eos. */
 function readFixture(name: "basic_cues.asc" | "unknown_directive.asc"): Buffer {
@@ -203,5 +207,80 @@ test.describe("Import / Export", () => {
       await expect(result.getByText(stat, { exact: true })).toBeVisible();
     }
     await expectProjectCounts(NAMES.reimport, { fixtures: 2, looks: 5, cueLists: 2, cues: 5 });
+  });
+
+  test("4. imports an ETC Eos file and shows the counts", async ({ page }) => {
+    const ie = new ImportExportPage(page);
+    await ie.open();
+    const result = await ie.importFile(
+      { name: `${NAMES.eos}.asc`, mimeType: "text/plain", buffer: readFixture("basic_cues.asc") },
+      "ETC Eos ASCII (.asc)"
+    );
+    // (importFile already checked the exact preview
+    //  "Will import <file> as ETC Eos ASCII (.asc) (auto-detected).")
+    await expect(result).toContainText(`Imported "${NAMES.eos}" from ETC Eos ASCII (.asc)`);
+    for (const stat of ["Fixtures: 2", "Looks: 5", "Cue lists: 2", "Cues: 5", "Groups: 0"]) {
+      await expect(result.getByText(stat, { exact: true })).toBeVisible();
+    }
+    // "Fixture definitions" is not checked: it depends on what the database
+    // already holds.
+    eosProjectId = await expectProjectCounts(NAMES.eos, { fixtures: 2, looks: 5, cueLists: 2, cues: 5 });
+  });
+
+  test("5. lists Eos warnings grouped by type", async ({ page }) => {
+    const ie = new ImportExportPage(page);
+    await ie.open();
+    // unknown_directive.asc gives these six "skipped" warnings on every
+    // import. (basic_cues.asc only warns the first time a database sees its
+    // fixture type, so it would pass on a fresh database and fail on a rerun.)
+    const result = await ie.importFile(
+      { name: `${NAMES.notices}.asc`, mimeType: "text/plain", buffer: readFixture("unknown_directive.asc") },
+      "ETC Eos ASCII (.asc)"
+    );
+    const notices = result.getByRole("region", { name: "Eos notices" });
+    await expect(notices).toBeVisible();
+    for (const group of [
+      "Effects skipped (1)",
+      "Submasters skipped (1)",
+      "Partitions skipped (1)",
+      "Magic sheets skipped (1)",
+      "Action triggers skipped (1)",
+      "Curves skipped (1)",
+    ]) {
+      await expect(notices.locator("summary", { hasText: group })).toHaveCount(1);
+    }
+    // A "Synthesized fixtures" group may also appear on a fresh database, so
+    // the total number of groups is not checked.
+    await notices.locator("summary", { hasText: "Effects skipped (1)" }).click();
+    await expect(notices.getByText("EOS effect not modeled", { exact: true })).toBeVisible();
+    await expectProjectCounts(NAMES.notices, { fixtures: 1, looks: 0, cueLists: 0, cues: 0 });
+  });
+
+  test("6. exports a project as ETC Eos ASCII", async ({ page }) => {
+    expect(eosProjectId, "test 4 must run first").toBeTruthy();
+    const ie = new ImportExportPage(page);
+    // Same remount guard as test 2, starting from a different project.
+    await ie.open(`project=${eosProjectId}`);
+    await expect(ie.exportProjectSelect()).toHaveValue(eosProjectId);
+    const file = await ie.exportProject(sourceId, "ETC Eos ASCII (.asc)");
+    expect(file.filename).toBe(`${NAMES.source}.asc`);
+    await expect(page.getByTestId("export-result")).toContainText(`Saved ${NAMES.source}.asc`);
+    const lines = file.content.split("\n");
+    expect(lines.slice(0, 3)).toEqual(["Ident 3:0", "Manufacturer ETC", "Console Eos"]);
+    expect(lines[3]).toMatch(/^\$\$Format \d+\.\d+$/);
+    expect(lines[4]).toBe(`$$Title ${NAMES.source}`);
+  });
+
+  test("7. ?section=export&project=<id> preselects that project", async ({ page }) => {
+    expect(eosProjectId, "test 4 must run first").toBeTruthy();
+    const ie = new ImportExportPage(page);
+    // Two different projects, and neither is the newest one (the Notices
+    // project from test 5), which a plain load would show. So a match cannot
+    // come from the default selection. Each pass is a fresh page load.
+    for (const id of [sourceId, eosProjectId]) {
+      await ie.open(`section=export&project=${id}`);
+      await expect(ie.section("export")).toHaveClass(/ring-2/);
+      await expect(ie.exportProjectSelect()).toHaveValue(id);
+    }
   });
 });
