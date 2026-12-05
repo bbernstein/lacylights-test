@@ -21,9 +21,10 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  * - The source project is seeded over GraphQL in beforeAll (an ETC Eos
  *   import of basic_cues.asc), so its counts are known and no other spec
  *   changes it.
- * - Every file this spec uploads is renamed so the project it creates is
- *   named "E2E Test IE ...". afterAll deletes those projects, and global
- *   setup's "E2E Test " cleanup is the backstop.
+ * - Every project this spec creates is named "E2E Test IE ...": Eos uploads
+ *   take the name from the (renamed) file, and JSON uploads get project.name
+ *   set inside the file. afterAll deletes those projects, and global setup's
+ *   "E2E Test " cleanup is the backstop.
  * - Tests run in order (serial mode). Test 3 re-imports the file test 2
  *   downloaded, and tests 6 and 7 use the project test 4 created. Running
  *   one of those alone (for example with --grep) stops at its "test N must
@@ -301,6 +302,17 @@ test.describe("Import / Export", () => {
     expect(lines.slice(0, 3)).toEqual(["Ident 3:0", "Manufacturer ETC", "Console Eos"]);
     expect(lines[3]).toMatch(/^\$\$Format \d+\.\d+$/);
     expect(lines[4]).toBe(`$$Title ${NAMES.source}`);
+    // The header alone is always written, so also check the body: the
+    // source's 2 patched channels, its 2 cue lists and its 5 cues.
+    expect(lines.filter((l) => /^\$Patch \d+ \d+ \d+$/.test(l))).toHaveLength(2);
+    expect(lines.filter((l) => l.startsWith("$CueList "))).toEqual(["$CueList 1", "$CueList 2"]);
+    expect(lines.filter((l) => l.startsWith("Cue "))).toEqual([
+      "Cue 1.5 1",
+      "Cue 1 2",
+      "Cue 2 2",
+      "Cue 3 2",
+      "Cue 5 2",
+    ]);
   });
 
   test("7. ?section=export&project=<id> preselects that project", async ({ page }) => {
@@ -309,6 +321,11 @@ test.describe("Import / Export", () => {
     // Two different projects, and neither is the newest one (the Notices
     // project from test 5), which a plain load would show. So a match cannot
     // come from the default selection. Each pass is a fresh page load.
+    // A plain load shows the newest project (the backend lists newest first),
+    // so check that neither project is the newest. This holds only if test 5
+    // ran.
+    const newest = (await listProjects())[0]?.id;
+    expect([sourceId, eosProjectId], "test 5 must run first (newest project)").not.toContain(newest);
     for (const id of [sourceId, eosProjectId]) {
       await ie.open(`section=export&project=${id}`);
       // fe marks the linked section only with this class (ImportExportPage.tsx:
