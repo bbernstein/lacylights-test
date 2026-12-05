@@ -12,7 +12,7 @@ LacyLights Test is the **central integration testing hub** for the entire LacyLi
 - Ensures DMX output correctness
 - Tests performance under load
 
-**This is NOT a unit test repository.** Unit tests live in each component's own repo. (One exception, for the workflow shared by every repo: see "Exception: shared workflows" below.)
+**This is NOT a unit test repository.** Unit tests live in each component's own repo. (One exception, for the workflow shared by every repo: see "Exception: shared workflows" below. This repo's own `pkg/` test helpers also have unit tests: `make test-pkg`.)
 
 ## Development Commands
 
@@ -27,6 +27,7 @@ make test-settings       # Run settings contract tests
 make test-dataexport     # Run CSV/XLSX data export contract tests
 make test-integration    # Run integration tests
 make test-workflows      # Test the shared claude-inline-review workflow (no server)
+make test-pkg           # Unit tests for the shared pkg/ helpers (no server)
 make check-workflow-drift # Local: known checked-out repos' copies match (fetch first)
 make test-distribution   # Run S3 distribution tests
 ```
