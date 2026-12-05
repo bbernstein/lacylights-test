@@ -26,9 +26,10 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  *   set inside the file. afterAll deletes those projects, and global setup's
  *   "E2E Test " cleanup is the backstop.
  * - Tests run in order (serial mode). Test 3 re-imports the file test 2
- *   downloaded, and tests 6 and 7 use the project test 4 created. Running
- *   one of those alone (for example with --grep) stops at its "test N must
- *   run first" check.
+ *   downloaded, and tests 6 and 7 use the project test 4 created. Test 7
+ *   also needs test 5, whose project must be the newest one. Running one of
+ *   those alone (for example with --grep) stops at its "test N must run
+ *   first" check.
  * - Only the browser download path (a blob link) is covered. The Mac app's
  *   native download bridge is not.
  */
@@ -318,12 +319,10 @@ test.describe("Import / Export", () => {
   test("7. ?section=export&project=<id> preselects that project", async ({ page }) => {
     expect(eosProjectId, "test 4 must run first").toBeTruthy();
     const ie = new ImportExportPage(page);
-    // Two different projects, and neither is the newest one (the Notices
-    // project from test 5), which a plain load would show. So a match cannot
-    // come from the default selection. Each pass is a fresh page load.
-    // A plain load shows the newest project (the backend lists newest first),
-    // so check that neither project is the newest. This holds only if test 5
-    // ran.
+    // A plain load selects fe's first project (the backend lists newest
+    // first; each test has a fresh context, so no saved project). Check that
+    // neither linked project is the newest (test 5's Notices project), so a
+    // match cannot come from the default selection. Each pass is a fresh load.
     const newest = (await listProjects())[0]?.id;
     expect([sourceId, eosProjectId], "test 5 must run first (newest project)").not.toContain(newest);
     for (const id of [sourceId, eosProjectId]) {
