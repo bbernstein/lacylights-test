@@ -702,3 +702,146 @@ func TestReader_FullBufferDoesNotBlockPong(t *testing.T) {
 	}
 	assertReaderAlive(t, conn)
 }
+
+func TestWithInitPayload_CopiesMap(t *testing.T) {
+	srv := newFakeServer(t)
+	payload := map[string]interface{}{"Authorization": "Bearer first"}
+	c := NewClient(srv.URL(), WithInitPayload(payload))
+	// Changing the caller's map after NewClient must not change what is sent.
+	payload["Authorization"] = "Bearer changed"
+	payload["extra"] = "added"
+
+	var initMsg Message
+	result := srv.serve(func(conn *websocket.Conn) error {
+		msg, err := readMsgErr(conn)
+		if err != nil {
+			return err
+		}
+		initMsg = msg
+		return writeMsgErr(conn, Message{Type: ConnectionAck})
+	})
+
+	require.NoError(t, connectWithin(t, c, context.Background(), waitLimit))
+	waitServe(t, result)
+
+	var got map[string]interface{}
+	require.NoError(t, json.Unmarshal(initMsg.Payload, &got), "init payload: %s", initMsg.Payload)
+	assert.Equal(t, map[string]interface{}{"Authorization": "Bearer first"}, got)
+}
+
+func TestClose_StopsHandshakeInProgress(t *testing.T) {
+	srv := newFakeServer(t)
+	c := NewClient(srv.URL())
+
+	gotInit := make(chan struct{})
+	result := srv.serve(func(conn *websocket.Conn) error {
+		if _, err := readMsgErr(conn); err != nil {
+			return err
+		}
+		close(gotInit)
+		// Never ack. Wait until the client closes the socket (the read
+		// fails), or until the deadline set by readMsgErr.
+		_, _ = readMsgErr(conn)
+		return nil
+	})
+
+	// A long deadline: Connect must not wait for it once Close has run.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	connectResult := startConnect(c, ctx)
+
+	select {
+	case <-gotInit:
+	case <-time.After(waitLimit):
+		t.Fatalf("server did not get connection_init within %s", waitLimit)
+	}
+
+	require.NoError(t, c.Close())
+	err := waitConnect(t, c, connectResult, waitLimit)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed in the chain, got %v", err)
+	waitServe(t, result)
+}
+
+func TestSubscribe_ContextAlreadyEnded(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ch, id, err := c.Subscribe(ctx, "subscription { s }", nil)
+	assert.True(t, errors.Is(err, context.Canceled), "want context.Canceled, got %v", err)
+	assert.Nil(t, ch)
+	assert.Empty(t, id)
+
+	// Nothing was sent: the next message the server reads is the pong, not
+	// a subscribe.
+	assertReaderAlive(t, conn)
+}
+
+func TestSubscribe_FullBufferKeepsTerminalMessage(t *testing.T) {
+	srv := newFakeServer(t)
+	c, conn := handshake(t, srv)
+	ch, id := subscribe(t, c, conn) // not read until the end
+
+	// Fill the buffer (100) with next messages, then end the subscription
+	// with an error while the buffer is still full.
+	for i := 0; i < 100; i++ {
+		writeMsg(t, conn, Message{ID: id, Type: Next, Payload: json.RawMessage(fmt.Sprintf(`{"data":{"n":%d}}`, i))})
+	}
+	writeMsg(t, conn, Message{ID: id, Type: Error, Payload: json.RawMessage(`[{"message":"boom"}]`)})
+	// The reader handles messages in order, so the pong proves it has
+	// already handled the error.
+	assertReaderAlive(t, conn)
+
+	var got []*Message
+	timeout := time.After(waitLimit)
+	for done := false; !done; {
+		select {
+		case msg, ok := <-ch:
+			if !ok {
+				done = true
+				break
+			}
+			got = append(got, msg)
+		case <-timeout:
+			t.Fatalf("subscription channel not closed within %s", waitLimit)
+		}
+	}
+
+	require.Len(t, got, 100, "the buffer holds 100 messages")
+	last := got[len(got)-1]
+	assert.Equal(t, Error, last.Type, "the error must be delivered, even with a full buffer")
+	assert.JSONEq(t, `[{"message":"boom"}]`, string(last.Payload))
+	// The oldest next (n=0) made room for the error.
+	assert.JSONEq(t, `{"data":{"n":1}}`, string(got[0].Payload))
+}
+
+func TestWriteFailure_EndsConnection(t *testing.T) {
+	srv := newFakeServer(t)
+	c := NewClient(srv.URL())
+	// Short, so the write below times out quickly. Set before Connect, so no
+	// other goroutine reads it yet.
+	c.writeTimeout = 200 * time.Millisecond
+
+	result := startConnect(c, context.Background())
+	conn := srv.accept(t)
+	require.Equal(t, ConnectionInit, readMsg(t, conn).Type)
+	writeMsg(t, conn, Message{Type: ConnectionAck})
+	require.NoError(t, waitConnect(t, c, result, waitLimit))
+
+	ch, _ := subscribe(t, c, conn)
+
+	// The server stays connected but stops reading. A subscribe far larger
+	// than the socket buffers then cannot be written before the write
+	// deadline, so the write fails while reads still work.
+	big := strings.Repeat("x", 32<<20)
+	_, _, err := c.Subscribe(context.Background(), "subscription { "+big+" }", nil)
+	require.Error(t, err, "the oversized subscribe should time out")
+
+	// The failed write must end the connection: every subscription channel
+	// closes, and the client reports ErrClosed from then on.
+	waitClosed(t, ch)
+	_, _, err = c.Subscribe(context.Background(), "subscription { s }", nil)
+	assert.True(t, errors.Is(err, ErrClosed), "want ErrClosed, got %v", err)
+}

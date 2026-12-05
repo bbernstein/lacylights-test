@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"strings"
@@ -35,8 +36,8 @@ const (
 	// handshakeTimeout bounds the HTTP upgrade, and the wait for
 	// connection_ack when the caller's context has no deadline.
 	handshakeTimeout = 10 * time.Second
-	// writeTimeout bounds each write to the socket.
-	writeTimeout = 10 * time.Second
+	// defaultWriteTimeout bounds each write to the socket.
+	defaultWriteTimeout = 10 * time.Second
 )
 
 // ErrClosed is returned when the client has been closed, or its connection
@@ -45,8 +46,9 @@ var ErrClosed = errors.New("websocket: connection closed")
 
 // Client is a WebSocket client for GraphQL subscriptions.
 type Client struct {
-	endpoint    string
-	initPayload map[string]interface{}
+	endpoint     string
+	initPayload  map[string]interface{}
+	writeTimeout time.Duration // bounds each write; tests shorten it
 
 	// mu guards the connection state and the handler map. It is never held
 	// while writing to the socket or while waiting.
@@ -69,11 +71,12 @@ type ClientOption func(*Client)
 
 // WithInitPayload sets the JSON payload sent with connection_init. Servers
 // read connection parameters from it, for example an "Authorization" value.
-// The map is sent unchanged. Without this option (or with a nil map),
-// connection_init has no payload.
+// The map's keys and values are sent unchanged. The map is copied (top level
+// only), so changing it after NewClient does not change what Connect sends.
+// Without this option (or with a nil map), connection_init has no payload.
 func WithInitPayload(payload map[string]interface{}) ClientOption {
 	return func(c *Client) {
-		c.initPayload = payload
+		c.initPayload = maps.Clone(payload)
 	}
 }
 
@@ -107,8 +110,9 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 	wsEndpoint = strings.Replace(wsEndpoint, "https://", "wss://", 1)
 
 	c := &Client{
-		endpoint: wsEndpoint,
-		handlers: make(map[string]chan *Message),
+		endpoint:     wsEndpoint,
+		writeTimeout: defaultWriteTimeout,
+		handlers:     make(map[string]chan *Message),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -123,8 +127,11 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 // ctx.Err()), or when the server closes the connection (the error wraps the
 // *websocket.CloseError, so its close code can be inspected). A failed Connect
 // leaves the client unconnected, so Connect may be tried again. Connect on a
-// connected client returns an "already connected" error, and Connect after
-// Close returns ErrClosed.
+// connected client returns an "already connected" error. Connect after Close,
+// or during a handshake that Close stopped, returns ErrClosed.
+//
+// A Client connects once: after its connection ends (Close, or a dropped
+// connection) Connect returns ErrClosed. Use NewClient to connect again.
 func (c *Client) Connect(ctx context.Context) error {
 	if err := c.checkCanConnect(); err != nil {
 		return err
@@ -180,15 +187,23 @@ func (c *Client) Connect(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	ctxErr := func(err error) error {
+	// whyFailed reports the cause of a failed handshake step: the context
+	// ending, or Close (which closes the socket), before the step's own error.
+	whyFailed := func(err error) error {
 		if ctx.Err() != nil {
 			return fmt.Errorf("waiting for connection_ack: %w", ctx.Err())
+		}
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return fmt.Errorf("waiting for connection_ack: %w", ErrClosed)
 		}
 		return err
 	}
 
 	if err := c.sendMessage(&Message{Type: ConnectionInit, Payload: initPayload}); err != nil {
-		return fail(ctxErr(fmt.Errorf("failed to send connection_init: %w", err)))
+		return fail(whyFailed(fmt.Errorf("failed to send connection_init: %w", err)))
 	}
 
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -199,7 +214,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 
 	if err := c.waitForAck(conn); err != nil {
-		return fail(ctxErr(err))
+		return fail(whyFailed(err))
 	}
 
 	// If the AfterFunc already started, the socket is (or soon will be)
@@ -278,6 +293,8 @@ func (c *Client) waitForAck(conn *websocket.Conn) error {
 // sends a normal close frame first (best effort). Close may be called more
 // than once, and at the same time as a connection drop; it always returns
 // nil. After Close, Connect, Subscribe and Unsubscribe return ErrClosed.
+// Close during a handshake closes the handshake's socket, so that Connect
+// returns ErrClosed right away instead of waiting for its timeout.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	c.closed = true
@@ -285,7 +302,12 @@ func (c *Client) Close() error {
 	c.mu.Unlock()
 
 	if !connected {
-		// Never connected (a handshake in progress sees closed and fails).
+		// Not connected yet. If a handshake is in progress, close its socket
+		// (gorilla allows Close from any goroutine) so the blocked read in
+		// Connect returns now. Connect then sees closed and returns ErrClosed.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return nil
 	}
 
@@ -308,10 +330,18 @@ func (c *Client) Close() error {
 // messages, and the subscription id. The channel gets next, error and
 // complete messages for this id, and is closed after error or complete,
 // after Unsubscribe, and when the connection ends. If the consumer falls
-// behind and the channel's buffer (100) is full, new messages are dropped.
+// behind and the channel's buffer (100) is full, a new next message is
+// dropped. An error or complete message is never dropped: the oldest queued
+// message is dropped to make room for it.
 // Subscribe before Connect returns a "not connected" error; after Close or a
-// dropped connection it returns ErrClosed.
+// dropped connection it returns ErrClosed. If ctx has already ended,
+// Subscribe returns ctx.Err() and sends nothing. ctx is checked only at the
+// start; the send itself is bounded by the client's write timeout.
 func (c *Client) Subscribe(ctx context.Context, query string, variables map[string]interface{}) (<-chan *Message, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+
 	payloadBytes, err := json.Marshal(SubscriptionPayload{
 		Query:     query,
 		Variables: variables,
@@ -406,7 +436,12 @@ func (c *Client) CollectMessages(ctx context.Context, query string, variables ma
 }
 
 // sendMessage writes one message. It checks the state under mu, releases
-// mu, and holds only writeMu for the write itself.
+// mu, and holds only writeMu for the write itself. A failed write closes the
+// socket: gorilla refuses every later write on that connection, but reads
+// can go on, so without the close the reader could wait forever on a
+// connection that can no longer send. Closing it makes the reader's next
+// read fail, and the reader then ends the connection and closes every
+// subscription channel.
 func (c *Client) sendMessage(msg *Message) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -426,10 +461,14 @@ func (c *Client) sendMessage(msg *Message) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		return err
+	err = conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	if err == nil {
+		err = conn.WriteMessage(websocket.TextMessage, data)
 	}
-	return conn.WriteMessage(websocket.TextMessage, data)
+	if err != nil {
+		_ = conn.Close()
+	}
+	return err
 }
 
 func readMessage(conn *websocket.Conn) (*Message, error) {
@@ -479,15 +518,31 @@ func (c *Client) handleMessages(conn *websocket.Conn) {
 
 		c.mu.Lock()
 		if ch, ok := c.handlers[msg.ID]; ok {
+			// error and complete both end a subscription.
+			terminal := msg.Type == Complete || msg.Type == Error
 			select {
 			case ch <- msg:
 			default:
-				// Channel full: drop the message rather than block the reader.
+				// Channel full. A next is dropped rather than block the
+				// reader. An error or complete must not be lost, so the
+				// oldest queued message is dropped to make room. Only this
+				// goroutine sends, and it holds mu, so after one receive
+				// there is room; the inner selects never block anyway.
+				if terminal {
+					select {
+					case <-ch:
+					default:
+					}
+					select {
+					case ch <- msg:
+					default:
+					}
+				}
 			}
 
-			// error and complete both end a subscription. Deleting the id
-			// means a complete that follows an error is ignored.
-			if msg.Type == Complete || msg.Type == Error {
+			// Deleting the id means a complete that follows an error is
+			// ignored.
+			if terminal {
 				close(ch)
 				delete(c.handlers, msg.ID)
 			}

@@ -168,6 +168,7 @@ test-workflows:
 ## test-pkg: Unit tests for the shared pkg/ helpers (no server; race detector on)
 test-pkg:
 	@# GRAPHQL_ENDPOINT is cleared: the pkg/graphql tests check the default endpoint.
+	@# -race needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
 	GRAPHQL_ENDPOINT= $(GO) test $(GOFLAGS) -race -count=1 ./pkg/...
 
 ## check-workflow-drift: Local, strict check that sibling repos have an identical claude-inline-review.yml
