@@ -51,18 +51,32 @@ func lbCreateProject(t *testing.T, ctx context.Context, client *graphql.Client, 
 	require.NoError(t, err)
 	require.NotEmpty(t, resp.CreateProject.ID)
 	id := resp.CreateProject.ID
-	t.Cleanup(func() { lbDeleteProject(client, id) })
+	t.Cleanup(func() { lbDeleteProject(t, client, id) })
 	return id
 }
 
-// lbDeleteProject deletes a test project with its own timeout, so cleanup
-// still runs when the test's context has already expired.
-func lbDeleteProject(client *graphql.Client, projectID string) {
+// lbDeleteProject removes a test project for good, with its own timeout, so
+// cleanup still runs when the test's context has already expired.
+// deleteProject only soft-deletes (it sets deleted_at and keeps the looks,
+// boards and buttons), so the project is then permanently deleted, which
+// removes those rows too. A failed delete is logged, not failed: cleanup
+// problems must not fail the contract, but they should be visible.
+func lbDeleteProject(t *testing.T, client *graphql.Client, projectID string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = client.Mutate(ctx, `
+	vars := map[string]interface{}{"id": projectID}
+	if err := client.Mutate(ctx, `
 		mutation DeleteProject($id: ID!) { deleteProject(id: $id) }
-	`, map[string]interface{}{"id": projectID}, nil)
+	`, vars, nil); err != nil {
+		t.Logf("cleanup: deleteProject(%s) failed: %v", projectID, err)
+		return
+	}
+	if err := client.Mutate(ctx, `
+		mutation PermanentlyDeleteProject($id: ID!) { permanentlyDeleteProject(id: $id) }
+	`, vars, nil); err != nil {
+		t.Logf("cleanup: permanentlyDeleteProject(%s) failed: %v", projectID, err)
+	}
 }
 
 // lbCreateBoard creates a look board in the project and returns its ID.
