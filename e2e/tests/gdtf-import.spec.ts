@@ -11,6 +11,7 @@ import {
 } from "../helpers/gdtf-files";
 import { graphql, GRAPHQL_URL } from "../helpers/graphql";
 import { setupCiProxy } from "../helpers/ci-proxy";
+import { FixturesPage } from "../pages/fixtures.page";
 
 /**
  * GDTF fixture import E2E tests
@@ -21,6 +22,9 @@ import { setupCiProxy } from "../helpers/ci-proxy";
  *   .gdtf archive that has no description.xml),
  * - the results CSV download,
  * - the new definition over GraphQL (same ID as in the CSV),
+ * - the add-fixture picker (manufacturer, model with a GDTF badge, both
+ *   modes); the dialog is cancelled, so no fixture uses the definition and
+ *   cleanup can delete it,
  * - a broken file on its own (read error listed, no Import button).
  *
  * Fixture definitions are global (shared by every project), so the spec
@@ -111,6 +115,10 @@ async function deleteE2eGdtfDefinitions(): Promise<number> {
     }
   }
   return defs.length;
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Opens the GDTF section of the Import / Export screen and returns it. */
@@ -221,7 +229,50 @@ test.describe("GDTF fixture import", () => {
     ]);
   });
 
-  test("3. a file without description.xml alone shows the error and no Import button", async ({
+  test("3. the imported definition appears in the add-fixture picker", async ({ page }) => {
+    const fixturesPage = new FixturesPage(page);
+    await fixturesPage.goto();
+    await fixturesPage.openAddFixtureModal();
+    const modal = page.getByTestId("add-fixture-modal");
+
+    await modal.getByLabel("Manufacturer", { exact: true }).fill(fixture.manufacturer);
+    const manufacturerOption = modal
+      .locator("button")
+      .filter({ hasText: new RegExp(`^${escapeRegex(fixture.manufacturer)}$`) });
+    await expect(manufacturerOption).toBeVisible({ timeout: 5000 });
+    await manufacturerOption.click();
+
+    const modelInput = modal.getByLabel("Model", { exact: true });
+    await modelInput.click();
+    await modelInput.fill(fixture.model);
+    const modelOption = modal
+      .locator("button")
+      .filter({ hasText: new RegExp(`^${escapeRegex(fixture.model)}`) });
+    await expect(modelOption).toHaveCount(1);
+    await expect(modelOption).toBeVisible({ timeout: 5000 });
+    await expect(modelOption.getByTestId("fixture-source-badge")).toHaveAttribute(
+      "data-source",
+      "GDTF",
+    );
+    await modelOption.click();
+
+    const mode = modal.locator("select#mode");
+    await expect(mode).toBeVisible();
+    await expect(mode.locator("option")).toHaveText([
+      "Select mode...",
+      "4ch (4 channels)",
+      "6ch (6 channels)",
+    ]);
+
+    // Close without adding: a fixture using the definition would block cleanup.
+    await modal.getByRole("button", { name: "Cancel", exact: true }).first().click();
+    await expect(page.getByRole("dialog")).toBeHidden({ timeout: 15000 });
+
+    // Still exactly one definition; the picker changed nothing.
+    expect(await findE2eGdtfDefinitions(fixture.manufacturer)).toHaveLength(1);
+  });
+
+  test("4. a file without description.xml alone shows the error and no Import button", async ({
     page,
   }) => {
     const section = await openGdtfSection(page);
