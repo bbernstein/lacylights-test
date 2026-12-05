@@ -345,8 +345,8 @@ test.describe("Import / Export", () => {
     // The backend fails before it reads the name, so a project made by
     // mistake could have any name. Look for any project id that is new.
     const idsBefore = new Set((await listProjects()).map((p) => p.id));
-    // Cut off mid-object, so the backend cannot parse it. The name inside is
-    // NAMES.bad, so afterAll would clean up a project if one were created.
+    // Cut off mid-object, so the backend cannot parse it. Any project made by
+    // mistake is deleted below, since afterAll only knows the NAMES values.
     const broken = `{"version":"1.0","project":{"name":${JSON.stringify(NAMES.bad)}},"fixtureInstances":[`;
     // importFile fails at once with the panel's error text (role="alert").
     await expect(
@@ -358,6 +358,15 @@ test.describe("Import / Export", () => {
     await expect(ie.section("import").getByRole("alert")).toContainText("Failed to import project");
     await expect(ie.importResult()).toHaveCount(0);
     const newIds = (await listProjects()).map((p) => p.id).filter((id) => !idsBefore.has(id));
+    // Best effort: delete any new project first, so a failure here does not
+    // leave it behind on a long-lived local backend.
+    for (const id of newIds) {
+      try {
+        await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id });
+      } catch (err) {
+        console.warn(`Test 8: deleting stray project ${id} failed: ${err}`);
+      }
+    }
     expect(newIds, "new project ids after the failed import").toEqual([]);
   });
 });
