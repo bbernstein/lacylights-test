@@ -54,8 +54,8 @@ type Client struct {
 	// while writing to the socket or while waiting.
 	mu         sync.Mutex
 	conn       *websocket.Conn
-	connecting bool // a Connect call is running
-	connected  bool
+	connecting bool          // a Connect call is running
+	connected  bool          // handshake done; stays true after a drop, so check closed first
 	closed     bool          // set by Close, or by the reader when it exits
 	done       chan struct{} // closed when the reader goroutine exits
 	msgID      int
@@ -69,6 +69,14 @@ type Client struct {
 	// handshakeHook, if set, runs just before the named handshake step.
 	// Tests use it to run Close at an exact point. It is nil in normal use.
 	handshakeHook func(step string)
+}
+
+// cutPrefixFold is strings.CutPrefix, but ignores letter case.
+func cutPrefixFold(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return s[len(prefix):], true
+	}
+	return s, false
 }
 
 // ClientOption configures a Client.
@@ -103,8 +111,8 @@ type SubscriptionPayload struct {
 
 // NewClient creates a new WebSocket client for GraphQL subscriptions.
 // An empty endpoint falls back to GRAPHQL_ENDPOINT, then to
-// http://localhost:4001/graphql. A leading http:// or https:// becomes ws://
-// or wss://; the rest of the URL is not changed.
+// http://localhost:4001/graphql. A leading http:// or https:// (in any
+// letter case) becomes ws:// or wss://; the rest of the URL is not changed.
 func NewClient(endpoint string, opts ...ClientOption) *Client {
 	if endpoint == "" {
 		endpoint = os.Getenv("GRAPHQL_ENDPOINT")
@@ -115,10 +123,11 @@ func NewClient(endpoint string, opts ...ClientOption) *Client {
 
 	// Convert the HTTP scheme to the WebSocket scheme. Only the prefix is
 	// rewritten, so an http:// inside the path or query stays as it is.
+	// Schemes are case-insensitive (HTTP:// works with net/http too).
 	wsEndpoint := endpoint
-	if rest, ok := strings.CutPrefix(endpoint, "https://"); ok {
+	if rest, ok := cutPrefixFold(endpoint, "https://"); ok {
 		wsEndpoint = "wss://" + rest
-	} else if rest, ok := strings.CutPrefix(endpoint, "http://"); ok {
+	} else if rest, ok := cutPrefixFold(endpoint, "http://"); ok {
 		wsEndpoint = "ws://" + rest
 	}
 
@@ -594,9 +603,12 @@ func (c *Client) handleMessages(conn *websocket.Conn) {
 
 		switch msg.Type {
 		case Ping:
-			// mu is not held here, so a slow write never blocks Subscribe or
-			// Close. An error means the connection is ending; the next read
-			// fails and cleans up.
+			// mu is not held here, so the pong never holds up the state
+			// checks in Subscribe or Close. The reader does wait for writeMu:
+			// while another write is stuck, no message reaches any
+			// subscription, for up to the write timeout. A write that times
+			// out closes the socket, so the next read fails and cleans up.
+			// The same happens if this pong fails.
 			_ = c.sendMessage(&Message{Type: Pong, Payload: msg.Payload})
 			continue
 		case Pong, ConnectionKeepAlive:

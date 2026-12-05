@@ -204,6 +204,8 @@ func TestNewClient_Endpoint(t *testing.T) {
 		{name: "https becomes wss", endpoint: "https://h/graphql", want: "wss://h/graphql"},
 		{name: "only the scheme changes", endpoint: "https://h/graphql?next=http://x", want: "wss://h/graphql?next=http://x"},
 		{name: "http inside an http URL is kept", endpoint: "http://h/graphql?next=https://x", want: "ws://h/graphql?next=https://x"},
+		{name: "upper-case HTTP becomes ws", endpoint: "HTTP://H/graphql", want: "ws://H/graphql"},
+		{name: "mixed-case Https becomes wss", endpoint: "Https://h/graphql", want: "wss://h/graphql"},
 		{name: "ws stays ws", endpoint: "ws://h/graphql", want: "ws://h/graphql"},
 		{name: "empty uses GRAPHQL_ENDPOINT", endpoint: "", env: "http://e:1/graphql", want: "ws://e:1/graphql"},
 		{name: "empty with empty env uses default", endpoint: "", env: "", want: "ws://localhost:4001/graphql"},
