@@ -304,7 +304,9 @@ test.describe("Import / Export", () => {
     expect(lines[3]).toMatch(/^\$\$Format \d+\.\d+$/);
     expect(lines[4]).toBe(`$$Title ${NAMES.source}`);
     // The header alone is always written, so also check the body: the
-    // source's 2 patched channels, its 2 cue lists and its 5 cues.
+    // source's 2 patched channels, its 2 cue lists and its 5 cues. The
+    // exporter sorts cue lists by name and renumbers them, so "Backups" (list
+    // 2 in the source file) is written as list 1 and holds cue 1.5.
     expect(lines.filter((l) => /^\$Patch \d+ \d+ \d+$/.test(l))).toHaveLength(2);
     expect(lines.filter((l) => l.startsWith("$CueList "))).toEqual(["$CueList 1", "$CueList 2"]);
     expect(lines.filter((l) => l.startsWith("Cue "))).toEqual([
@@ -358,11 +360,14 @@ test.describe("Import / Export", () => {
     await expect(ie.section("import").getByRole("alert")).toContainText("Failed to import project");
     await expect(ie.importResult()).toHaveCount(0);
     const newIds = (await listProjects()).map((p) => p.id).filter((id) => !idsBefore.has(id));
-    // Best effort: delete any new project first, so a failure here does not
-    // leave it behind on a long-lived local backend.
+    // Best effort: delete every new project id first (owner decision), so a
+    // failure here does not leave it behind on a long-lived local backend.
     for (const id of newIds) {
       try {
-        await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id });
+        const res = await graphql(`mutation ($id: ID!) { deleteProject(id: $id) }`, { id });
+        if (res.errors?.length) {
+          console.warn(`Test 8: deleting stray project ${id} failed: ${JSON.stringify(res.errors)}`);
+        }
       } catch (err) {
         console.warn(`Test 8: deleting stray project ${id} failed: ${err}`);
       }
