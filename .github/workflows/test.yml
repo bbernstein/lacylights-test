@@ -120,6 +120,138 @@ jobs:
         env:
           GO_SERVER_URL: http://localhost:4001/graphql
 
+  # Runs the Art-Net contract packages (dmx, fade, effects) against a server whose Art-Net output can
+  # only reach loopback. Not a required check yet: it runs on every PR, push and manual run so its
+  # stability can be watched for about two weeks before it is made required.
+  artnet-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Display test configuration
+        run: |
+          echo "Testing configuration:"
+          echo "  lacylights-test: ${{ github.event.inputs.lacylights-test-branch || github.ref_name }}"
+          echo "  lacylights-go: ${{ github.event.inputs.lacylights-go-branch || 'main' }}"
+          echo "  lacylights-fe: ${{ github.event.inputs.lacylights-fe-branch || 'main' }} (future use)"
+          echo "  lacylights-mcp: ${{ github.event.inputs.lacylights-mcp-branch || 'main' }} (future use)"
+
+      - name: Checkout test repo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.lacylights-test-branch || github.ref }}
+
+      - name: Checkout lacylights-go server
+        uses: actions/checkout@v4
+        with:
+          repository: bbernstein/lacylights-go
+          ref: ${{ github.event.inputs.lacylights-go-branch || 'main' }}
+          path: lacylights-go
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache-dependency-path: |
+            go.sum
+            lacylights-go/go.sum
+
+      - name: Build lacylights-go server
+        working-directory: lacylights-go
+        run: |
+          go mod download
+          go build -o lacylights-go ./cmd/server
+
+      # Before the server starts: drop any Art-Net (UDP 6454) packet that is not headed to loopback.
+      # The steps below have no if:, so if this step fails the server never starts.
+      - name: Install Art-Net loopback guard
+        id: guard
+        run: |
+          sudo iptables -I OUTPUT 1 -p udp --dport 6454 ! -d 127.0.0.0/8 -m comment --comment lacylights-artnet-guard -j DROP
+          sudo ip6tables -I OUTPUT 1 -p udp --dport 6454 ! -d ::1/128 -m comment --comment lacylights-artnet-guard -j DROP
+          sudo iptables -L OUTPUT -v -n -x
+          sudo ip6tables -L OUTPUT -v -n -x
+
+      - name: Start lacylights-go server (Art-Net on, loopback only)
+        working-directory: lacylights-go
+        run: |
+          rm -f artnet.db artnet.db-*
+          ./lacylights-go > "$RUNNER_TEMP/artnet-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/artnet-server.pid"
+          echo "Waiting for server to start..."
+          # Wait up to 30 seconds for server to be ready
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4001/graphql -X POST \
+              -H "Content-Type: application/json" \
+              -d '{"query":"{ __typename }"}' > /dev/null 2>&1; then
+              echo "Server is ready!"
+              exit 0
+            fi
+            echo "Attempt $i: Server not ready yet..."
+            sleep 1
+          done
+          echo "Server failed to start after 30 seconds"
+          exit 1
+        env:
+          PORT: "4001"
+          AUTH_ENABLED: "false"
+          ARTNET_ENABLED: "true"
+          ARTNET_BROADCAST: "127.0.0.1"
+          ARTNET_PORT: "6454"
+          DATABASE_URL: "file:./artnet.db"
+          OFL_IMPORT_ENABLED: "false"
+
+      # Checks systemInfo first, then fails on any skipped test or when no test passed.
+      - name: Run Art-Net contract tests
+        run: make test-artnet
+        env:
+          GO_SERVER_URL: http://localhost:4001/graphql
+
+      - name: Stop lacylights-go server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/artnet-server.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/artnet-server.pid")" 2>/dev/null || true
+          fi
+          # Give the last packets time to be counted before the guard is checked.
+          sleep 1
+
+      # Fails if either guard rule is missing or dropped any packet: a server sending Art-Net off
+      # loopback can never pass quietly. Both tools are checked before the step exits. Keep this run
+      # free of ${{ }} expressions: integration/workflows/artnetjob runs it with fake iptables.
+      - name: Check Art-Net loopback guard
+        if: always() && steps.guard.outcome != 'skipped'
+        run: |
+          status=0
+          for tool in iptables ip6tables; do
+            listing="$(sudo "$tool" -L OUTPUT -v -n -x)" || listing=""
+            # Count the tagged lines and add up their packet counts (the first field). A rerun that
+            # inserted the rule twice must not hide a count on the second line.
+            read -r lines dropped <<< "$(printf '%s\n' "$listing" | awk 'index($0, "lacylights-artnet-guard") { n++; s += $1 } END { print n + 0, s + 0 }')"
+            if [ "$lines" -eq 0 ]; then
+              echo "::error::$tool Art-Net guard rule is missing"
+              status=1
+            elif [ "$dropped" -ne 0 ]; then
+              echo "::error::$tool Art-Net guard dropped $dropped packet(s) headed off loopback"
+              status=1
+            else
+              echo "$tool Art-Net guard: 0 packets dropped"
+            fi
+          done
+          exit "$status"
+
+      - name: Upload Art-Net logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: artnet-contracts-logs
+          path: |
+            ${{ runner.temp }}/artnet-server.log
+            artnet-contracts.log
+          retention-days: 14
+          if-no-files-found: ignore
+
   lint:
     runs-on: ubuntu-latest
 

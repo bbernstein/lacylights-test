@@ -9,10 +9,16 @@ GO_SERVER_URL ?= http://localhost:4001/graphql
 # Art-Net settings (standard port 6454, localhost for testing)
 ARTNET_LISTEN_PORT ?= 6454
 
+# Contract packages that need Art-Net output from the server (defined once, here).
+ARTNET_CONTRACT_PKGS := ./contracts/dmx/... ./contracts/fade/... ./contracts/effects/...
+# Every other contract package, found with go list, so a new package runs in test-ci automatically.
+# Recursive (=) so go list runs only when a target uses it.
+CI_CONTRACT_PKGS = $(filter-out $(shell $(GO) list $(ARTNET_CONTRACT_PKGS)),$(shell $(GO) list ./contracts/...))
+
 .PHONY: all build clean test test-ci test-all test-workflows test-pkg check-workflow-drift test-contracts test-contracts-go \
-        test-dmx test-fade test-effects test-preview test-settings test-undo test-dataexport lint help deps \
+        test-dmx test-fade test-effects test-artnet test-preview test-settings test-undo test-dataexport lint help deps \
         start-go-server stop-go-server wait-for-server test-load run-load-tests \
-        e2e e2e-ui e2e-setup e2e-headed
+        e2e e2e-ui e2e-setup e2e-headed list-ci-contracts list-artnet-contracts
 
 # =============================================================================
 # DEFAULT TARGET
@@ -87,6 +93,14 @@ test-effects:
 		$(GO) test $(GOFLAGS) ./contracts/effects/...
 
 # =============================================================================
+# ART-NET CONTRACT TESTS (dmx, fade, effects together)
+# =============================================================================
+
+## test-artnet: Run ARTNET_CONTRACT_PKGS; needs a server with Art-Net on, broadcasting to 127.0.0.1; fails on any skipped test
+test-artnet:
+	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) ARTNET_LISTEN_PORT=$(ARTNET_LISTEN_PORT) GO=$(GO) ./scripts/run-artnet-contracts.sh $(ARTNET_CONTRACT_PKGS)
+
+# =============================================================================
 # PREVIEW TESTS
 # =============================================================================
 
@@ -148,21 +162,30 @@ test:
 		$(GO) test $(GOFLAGS) -p 1 ./contracts/...
 
 ## test-ci: Run tests suitable for CI (no Art-Net, no S3 distribution)
-## This skips fade/DMX tests that require Art-Net packet capture
+## Runs every contract package except ARTNET_CONTRACT_PKGS (those need Art-Net packet capture)
 test-ci:
 	@echo "Running CI-safe tests (no Art-Net required)..."
 	@# All suites always run, and the target fails if any does, so none can hide another.
 	@# The workflow tests and the pkg/ unit tests need no server.
 	@# GRAPHQL_ENDPOINT is cleared for the pkg/ tests: the pkg/graphql tests check the default endpoint.
 	@# The pkg/ tests use -race, which needs cgo and a C compiler (Xcode command line tools on macOS); CI has both.
+	@# If go list finds no contract packages, fail instead of passing with nothing run.
 	status=0; \
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/... || status=1; \
 	GRAPHQL_ENDPOINT= $(GO) test $(GOFLAGS) -race -count=1 ./pkg/... || status=1; \
-	GRAPHQL_ENDPOINT=$(GO_SERVER_URL) SKIP_FADE_TESTS=1 \
-		$(GO) test $(GOFLAGS) -p 1 ./contracts/api/... ./contracts/crud/... ./contracts/dataexport/... ./contracts/importexport/... ./contracts/ofl/... ./contracts/playback/... ./contracts/preview/... ./contracts/settings/... ./contracts/undo/... || status=1; \
+	$(if $(strip $(CI_CONTRACT_PKGS)),GRAPHQL_ENDPOINT=$(GO_SERVER_URL) SKIP_FADE_TESTS=1 \
+		$(GO) test $(GOFLAGS) -p 1 $(CI_CONTRACT_PKGS) || status=1;,echo "test-ci: no contract packages found (go list failed?)" >&2; status=1;) \
 	exit $$status
 
-## test-workflows: Test the shared claude-inline-review workflow's setup step and sandbox (no server)
+## list-ci-contracts: Print the contract packages test-ci runs, one import path per line
+list-ci-contracts:
+	@printf '%s\n' $(CI_CONTRACT_PKGS)
+
+## list-artnet-contracts: Print the contract packages that need Art-Net, one import path per line
+list-artnet-contracts:
+	@$(GO) list $(ARTNET_CONTRACT_PKGS)
+
+## test-workflows: Test CI workflow shell and tooling (inline review setup step, Art-Net job) — no server
 test-workflows:
 	$(GO) test $(GOFLAGS) -count=1 ./integration/workflows/...
 
@@ -228,6 +251,7 @@ help:
 	@echo "Test targets:"
 	@echo "  test      - Run all contract tests (requires server with Art-Net on localhost)"
 	@echo "  test-ci   - Run CI-safe tests (no Art-Net capture required)"
+	@echo "  test-artnet - Run Art-Net contract tests (server broadcasting to 127.0.0.1); fails on any skip"
 	@echo "  test-all  - Run all tests including integration tests"
 
 # =============================================================================

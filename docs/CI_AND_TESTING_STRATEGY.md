@@ -26,8 +26,9 @@
 ./scripts/run-tests.sh ci
 ```
 **What it does**:
-- Skips Art-Net dependent tests (fade/DMX)
-- Runs: API, CRUD, Preview, Playback, Settings, Undo, OFL, ImportExport
+- Skips the Art-Net tests (`contracts/dmx`, `contracts/fade`, `contracts/effects`). In CI they are not left out:
+  they run in their own `artnet-contracts` job (see the Jobs block below)
+- Runs: API, CRUD, DataExport, Preview, Playback, Settings, Undo, OFL, ImportExport (every other contract package)
 - ~30 seconds execution time
 
 #### 3. Run Specific Test Suites
@@ -61,7 +62,8 @@ make e2e-headed       # Headed browser mode
 
 # All tests
 make test             # All contract tests (requires Art-Net)
-make test-ci          # CI-safe tests (no Art-Net)
+make test-ci          # CI-safe tests (no Art-Net): every contract package except dmx/fade/effects
+make test-artnet      # dmx/fade/effects; needs a server sending Art-Net to 127.0.0.1; any skip fails
 make test-all         # Everything including integration
 ```
 
@@ -73,9 +75,19 @@ make test-all         # Everything including integration
 ```yaml
 Jobs:
   test:         # Contract tests (CI-safe)
+  artnet-contracts:  # dmx/fade/effects with Art-Net on loopback (not required yet)
   lint:         # Go linting
   e2e:          # Playwright E2E tests
 ```
+
+The `artnet-contracts` job runs `make test-artnet`. It has three safety layers: a firewall rule
+(tagged `lacylights-artnet-guard`) that drops any Art-Net packet not headed to loopback, with a final
+step that fails if the rule is missing or dropped any packet; a server started with
+`ARTNET_BROADCAST=127.0.0.1` and a fresh database; and a `systemInfo` preflight that stops the run
+before any test starts unless the server reports `artnetEnabled=true` and
+`artnetBroadcastAddress=127.0.0.1`. Any skipped test fails the job. `make test-ci` finds its contract
+packages with `go list`, so a new package runs there automatically; a package that needs Art-Net
+output must be added to `ARTNET_CONTRACT_PKGS` in the Makefile.
 
 **lacylights-go** (.github/workflows/ci.yml):
 ```yaml
@@ -446,6 +458,13 @@ Coverage thresholds enforced by `scripts/check-coverage.sh`:
 **Symptom**: DMX/fade tests skip with "Art-Net receiver not available"
 **Cause**: Backend not configured with `ARTNET_BROADCAST=127.0.0.1`
 **Solution**: Ensure backend started with Art-Net enabled (scripts handle this)
+
+Under `make test-artnet` (and the `artnet-contracts` CI job) a skip is not quiet: any skipped test
+fails the run, and the skipped tests are listed. If the run stops before the tests with
+`artnet preflight: FAILED`, the message shows what the server reported for `artnetEnabled` and
+`artnetBroadcastAddress`. Restart the server with `ARTNET_ENABLED=true ARTNET_BROADCAST=127.0.0.1`
+and a fresh database. If the receiver port is busy, use another port for both the server
+(`ARTNET_PORT`) and the tests (`ARTNET_LISTEN_PORT`).
 
 ### E2E Tests Timing Out
 
