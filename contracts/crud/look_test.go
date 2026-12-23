@@ -3,7 +3,6 @@ package crud
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -667,10 +666,8 @@ func TestLookCloneAndDuplicate(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotEqual(t, originalLookID, dupResp.DuplicateLook.ID)
 		// The exact name format is tested in lacylights-go; the contract here is only
-		// that the copy is named after the source look and can be told apart from it.
-		assert.True(t, strings.HasPrefix(dupResp.DuplicateLook.Name, "Original Look"),
-			"duplicate name %q should start with the source look's name", dupResp.DuplicateLook.Name)
-		assert.NotEqual(t, "Original Look", dupResp.DuplicateLook.Name)
+		// that the copy's name is the source look's name plus a suffix.
+		assert.Regexp(t, `^Original Look \S`, dupResp.DuplicateLook.Name)
 	})
 }
 
