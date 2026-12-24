@@ -665,7 +665,9 @@ func TestLookCloneAndDuplicate(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.NotEqual(t, originalLookID, dupResp.DuplicateLook.ID)
-		assert.Contains(t, dupResp.DuplicateLook.Name, "Copy")
+		// The exact name format is tested in lacylights-go; the contract here is only
+		// that the copy's name is the source look's name plus a suffix.
+		assert.Regexp(t, `^Original Look \S`, dupResp.DuplicateLook.Name)
 	})
 }
 
